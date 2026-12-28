@@ -30,7 +30,13 @@ const (
 	CodeIssue      = 1040
 	CodeBurn       = 1050
 	CodeOpened     = 5000
+	CodeLinked     = 5100 // customer linked to account
+	CodeChanged    = 5110 // customer link changed
+	CodeGuardian   = 5120 // guardian appointed or replaced
 )
+
+// MarkCodes are the codes that the customer layer may leave in an account.
+var MarkCodes = map[uint32]bool{CodeLinked: true, CodeChanged: true, CodeGuardian: true}
 
 // PaymentCodes are the codes an account holder may choose for a payment.
 var PaymentCodes = map[uint32]string{

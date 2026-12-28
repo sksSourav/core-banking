@@ -52,6 +52,25 @@ func Dial(url string) (*Client, error) {
 	return c, nil
 }
 
+// Refused is a refusal by the server.
+type Refused struct{ Code, Text string }
+
+func (r *Refused) Error() string { return fmt.Sprintf("%s (%s)", r.Text, r.Code) }
+
+// Final reports whether the server has looked at an order and will never carry it
+// out. After any other error, the same order may still be, or become, done.
+func Final(err error) bool {
+	var r *Refused
+	if !errors.As(err, &r) {
+		return false
+	}
+	switch r.Code {
+	case "no_leader", "unknown_outcome", "stopped", "busy", "internal", "unreadable":
+		return false
+	}
+	return true
+}
+
 // errAgain means that another server, or a later moment, can bring an answer.
 type errAgain struct{ error }
 
@@ -104,7 +123,7 @@ func (c *Client) once(url, method, path string, body []byte, out any, head map[s
 	if p.StatusCode != http.StatusOK {
 		var f api.Failure
 		if json.Unmarshal(b, &f) == nil && f.Code != "" {
-			err = fmt.Errorf("%s (%s)", f.Text, f.Code)
+			err = &Refused{f.Code, f.Text}
 			if p.StatusCode == http.StatusServiceUnavailable {
 				err = errAgain{err}
 			}

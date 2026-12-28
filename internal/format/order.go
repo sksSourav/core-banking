@@ -18,6 +18,7 @@ const (
 	OpRelease Op = 5 // the payee declines a hold
 	OpIssue   Op = 6 // new money from the issuance account
 	OpFee     Op = 7 // one account's fee for one past day
+	OpMark    Op = 8 // the customer layer changed something; only a hash, no money
 )
 
 // Role says who signed an order.
@@ -28,6 +29,7 @@ const (
 	RoleCourt      Role = 1 // only for corrections
 	RoleIssuers    Role = 2 // two keys
 	RoleFeeServers Role = 3 // two keys
+	RoleCustomers  Role = 4 // the customer layer; only for marks
 )
 
 const (

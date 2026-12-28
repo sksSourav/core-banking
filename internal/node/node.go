@@ -148,6 +148,7 @@ func Init(dir, currency string, fees FeeTable, yearlyLimit int64, now int64) (*G
 		}
 		pub[name] = Public(k)
 	}
+	g.CustomerKey = pub["customers"]
 	g.OperatorKey, g.CourtKey = pub["operator"], pub["court"]
 	g.IssuerKeys = [2]Hash{pub["issuer1"], pub["issuer2"]}
 	g.FeeServerKeys = [2]Hash{pub["fee1"], pub["fee2"]}

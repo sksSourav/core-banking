@@ -73,7 +73,7 @@ This makes the folders `bank/server-1` to `bank/server-5`. Move each to its own 
 
 ## What is not in it yet
 
-- The two copies abroad, and safety level Global. An order with this level is accepted, but it is only as safe as Standard.
+- The two copies abroad, and safety level Global. An order with this level is refused.
 - Adding or replacing a server while the system runs. The list of servers is fixed at the start.
 - More than one shard, moving an account, sub-accounts.
 - The customer ring, joint accounts, guardians, lost-key recovery, closing an account.
@@ -145,7 +145,7 @@ The tests run on Linux, Windows and macOS. Not tested: a real power cut, many da
 - The fee program reads the whole ledger for each day.
 - If the last batch on the disk is damaged before a checkpoint covers it, it looks like a crash. It is set aside in a file and the server warns. Checkpoints come every 10 seconds.
 - If the leader changes between the two fee servers, the first one must run again.
-- `init` puts all six keys in one folder. In real use they belong to different people.
+- `init` puts all seven keys in one folder. In real use they belong to different people.
 
 ## A full system by hand
 

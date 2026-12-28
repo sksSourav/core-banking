@@ -120,11 +120,11 @@ func cmdInit(args []string) error {
 	}
 	fmt.Printf("New %s system in %s\nIssuance account %s\nFee account      %s\n", g.Currency, *data, g.IssuanceAccount, g.FeeAccount)
 	if *servers != 1 {
-		fmt.Printf("\nEach server has its own folder: %s to %s.\nMove each folder to its server and start it there with \"corebank serve -data FOLDER\".\nThe folder %s/keys holds six keys. Give them to the people they belong to and\nremove them from this computer.\n",
+		fmt.Printf("\nEach server has its own folder: %s to %s.\nMove each folder to its server and start it there with \"corebank serve -data FOLDER\".\nThe folder %s/keys holds seven keys. Give them to the people they belong to and\nremove them from this computer.\n",
 			copies.Folder(*data, 1), copies.Folder(*data, *servers), *data)
 		return nil
 	}
-	fmt.Printf("\nThe folder %s/keys holds six keys. The server needs only operator.key.\nGive the others to the people they belong to and remove them from this computer.\n", *data)
+	fmt.Printf("\nThe folder %s/keys holds seven keys. The server needs only operator.key.\nGive the others to the people they belong to and remove them from this computer.\n", *data)
 	return nil
 }
 

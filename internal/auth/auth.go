@@ -27,6 +27,8 @@ func Verify(g *Genesis, s *SignedOrder, holder Hash) bool {
 		return one && s.Op == OpPay && s.Code == CodeCorrection && ok(g.CourtKey, s.Sigs[0])
 	case RoleIssuers:
 		return s.Op == OpIssue && ok(g.IssuerKeys[0], s.Sigs[0]) && ok(g.IssuerKeys[1], s.Sigs[1])
+	case RoleCustomers:
+		return one && s.Op == OpMark && ok(g.CustomerKey, s.Sigs[0])
 	case RoleFeeServers:
 		return s.Op == OpFee && ok(g.FeeServerKeys[0], s.Sigs[0]) && ok(g.FeeServerKeys[1], s.Sigs[1])
 	}

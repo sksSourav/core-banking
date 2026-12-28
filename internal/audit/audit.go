@@ -398,6 +398,13 @@ func (a *auditor) order(s *SignedOrder) {
 		delete(a.fees, k)
 		a.rep.FeesPosted += s.Amount
 		a.move(&s.Order)
+	case OpMark:
+		a.signed(s, 0, a.g.CustomerKey)
+		if s.Role != RoleCustomers || !MarkCodes[s.Code] || s.Narration == (Hash{}) || s.Amount != 0 {
+			a.fail(6, "a mark that does not follow the rules")
+		}
+		a.txns[s.Txn] = payment{}
+		a.want = []Entry{{Txn: s.Txn, Account: s.Account, Code: s.Code, Safety: Standard, Narration: s.Narration}}
 	default:
 		a.fail(6, "unknown order")
 	}

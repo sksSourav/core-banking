@@ -8,14 +8,17 @@ import (
 // Genesis is the first record of the log. It fixes the currency, the keys and
 // the fee table of one system.
 type Genesis struct {
-	Format           int       `json:"format"`
-	Instance         ID        `json:"instance"`
-	Currency         string    `json:"currency"`
-	CreatedUTCms     int64     `json:"created_utc_ms"`
-	OperatorKey      Hash      `json:"operator_key"`
-	CourtKey         Hash      `json:"court_key"`
-	IssuerKeys       [2]Hash   `json:"issuer_keys"`
-	FeeServerKeys    [2]Hash   `json:"fee_server_keys"`
+	Format        int     `json:"format"`
+	Instance      ID      `json:"instance"`
+	Currency      string  `json:"currency"`
+	CreatedUTCms  int64   `json:"created_utc_ms"`
+	OperatorKey   Hash    `json:"operator_key"`
+	CourtKey      Hash    `json:"court_key"`
+	IssuerKeys    [2]Hash `json:"issuer_keys"`
+	FeeServerKeys [2]Hash `json:"fee_server_keys"`
+	// CustomerKey belongs to the customer layer. It can only leave marks. Without
+	// it, the core accepts no marks.
+	CustomerKey      Hash      `json:"customer_key,omitzero"`
 	YearlyIssueLimit int64     `json:"yearly_issue_limit"`
 	IssuanceAccount  AccountNo `json:"issuance_account"`
 	FeeAccount       AccountNo `json:"fee_account"`
