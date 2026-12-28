@@ -21,7 +21,7 @@ import (
 
 // Input is what an auditor receives. Only Log is required.
 type Input struct {
-	Log         string
+	Log         string       // folder with the ledger files
 	Checkpoints []Checkpoint // the operator's own list
 	Witnessed   []Checkpoint // what a witness saw and kept
 	Receipts    []Receipt    // receipts that people hand in
@@ -60,7 +60,7 @@ type Report struct {
 	Entries     uint64         `json:"entries"`
 	Orders      uint64         `json:"orders"`
 	Accounts    int            `json:"accounts"`
-	Bytes       int64          `json:"bytes"`
+	Size        int64          `json:"bytes"`
 	Money       int64          `json:"money"`
 	FeesPosted  int64          `json:"fees_posted"`
 	FeeDaysOpen int            `json:"fee_days_open"` // sealed account-days not posted yet
@@ -79,6 +79,7 @@ type account struct {
 	balance  int64
 	position uint64
 	last     Hash
+	loc      int64
 }
 
 type payment struct {
@@ -114,6 +115,7 @@ type auditor struct {
 	receipts map[Hash]bool   // entry hashes named by receipts, seen yet
 	batch    *store.Batch
 	want     []Entry // entries the last order must have caused
+	ended    *Ended  // and the end of a hold, if it closed one
 	record   int64
 
 	sigs chan sigJob
@@ -160,7 +162,7 @@ func Run(in Input) (*Report, error) {
 			}
 		}()
 	}
-	tail, err := store.Read(in.Log, a.read)
+	tail, err := store.Read(in.Log, store.Cursor{}, a.read)
 	close(a.sigs)
 	a.wg.Wait()
 	var damage *store.Damage
@@ -207,13 +209,13 @@ func (a *auditor) fail(check int, text string, args ...any) {
 func (a *auditor) read(b *store.Batch) error {
 	a.batch = b
 	a.rep.Batches = b.Seq
-	a.rep.LastHash = b.Hash
+	a.rep.LastHash, a.rep.Size = b.Hash, b.End.Offset
 	if _, wanted := a.hashes[b.Seq]; wanted {
 		a.hashes[b.Seq] = b.Hash
 	}
-	for _, r := range b.Records {
-		a.record = r.Offset
-		a.rep.Bytes += int64(len(r.Data))
+	for i := range b.Records {
+		r := &b.Records[i]
+		a.record = r.Loc
 		if !a.started {
 			if r.Type != store.RecGenesis || json.Unmarshal(r.Data, &a.g) != nil || a.g.Check() != nil {
 				a.fail(1, "the log does not begin with a valid first record")
@@ -224,30 +226,34 @@ func (a *auditor) read(b *store.Batch) error {
 			a.accounts[a.g.FeeAccount] = &account{key: a.g.OperatorKey}
 			continue
 		}
-		if len(a.want) > 0 && r.Type != store.RecEntry {
+		if a.ended != nil && r.Type != store.RecEnded {
+			a.fail(3, "the end of a hold is missing")
+			a.ended = nil
+		}
+		if len(a.want) > 0 && r.Type != store.RecEntry && r.Type != store.RecEnded {
 			a.fail(3, "an order without all of its entries")
 			a.want = nil
 		}
 		switch r.Type {
-		case store.RecOrder:
+		case store.RecOrder, store.RecPay:
 			a.rep.Orders++
-			s, err := DecodeSignedOrder(r.Data)
+			s, err := b.Order(i, a.g.Instance)
 			if err != nil {
 				a.fail(6, "unreadable order: %v", err)
 				continue
 			}
 			a.order(&s)
 		case store.RecEntry:
-			a.entry(r.Data)
-		case store.RecExpired:
-			a.expired(r.Data)
+			a.entry(r)
+		case store.RecEnded:
+			a.end(r.Data)
 		default:
 			a.fail(1, "unknown record")
 		}
 	}
-	if len(a.want) > 0 {
+	if len(a.want) > 0 || a.ended != nil {
 		a.fail(3, "an order without all of its entries")
-		a.want = nil
+		a.want, a.ended = nil, nil
 	}
 	return nil
 }
@@ -266,10 +272,16 @@ func (a *auditor) order(s *SignedOrder) {
 	if s.Instance != a.g.Instance {
 		a.fail(6, "the order belongs to another system")
 	}
-	if s.Op != OpFee && (s.ValidUntil < now || s.ValidUntil > now+DayMs) {
+	if s.Op != OpFee && (s.ValidUntil < now || s.ValidUntil > now+NumberPastMs) {
 		a.fail(6, "the order was outside its time limit")
 	}
+	if s.Op == OpFee && s.Txn != FeeTxn(a.g.Instance, s.Account, s.Day) {
+		a.fail(1, "a fee with a wrong transaction number")
+	}
 	if s.Op != OpCommit && s.Op != OpRelease {
+		if s.Op != OpFee && !s.Txn.Fresh(now) {
+			a.fail(1, "a transaction number that was not new")
+		}
 		if _, used := a.txns[s.Txn]; used {
 			a.fail(1, "transaction number used twice")
 			return
@@ -343,7 +355,9 @@ func (a *auditor) order(s *SignedOrder) {
 		}
 		a.signed(s, 0, payer.key)
 		delete(a.holds, s.Txn)
+		a.ended = &Ended{Txn: s.Txn, UTCms: now, State: Done, Digest: h.order.Digest().Short(), By: s.Account}
 		if s.Op == OpRelease {
+			a.ended.State = Released
 			a.txns[s.Txn] = payment{}
 			return
 		}
@@ -403,8 +417,13 @@ func (a *auditor) move(o *Order) {
 	a.want = []Entry{d, c}
 }
 
-func (a *auditor) entry(b []byte) {
+func (a *auditor) entry(r *store.Record) {
 	a.rep.Entries++
+	previous, b, err := r.Entry()
+	if err != nil {
+		a.fail(1, "%v", err)
+		return
+	}
 	e, h, err := DecodeEntry(b)
 	if err != nil {
 		a.fail(1, "%v", err)
@@ -438,7 +457,10 @@ func (a *auditor) entry(b []byte) {
 	if acc.balance < 0 && e.Account != a.g.IssuanceAccount {
 		a.fail(2, "account %s is below zero at position %d", e.Account, e.Position)
 	}
-	acc.position, acc.last = e.Position, h
+	if previous != acc.loc {
+		a.fail(1, "account %s: entry %d points to a wrong place", e.Account, e.Position)
+	}
+	acc.position, acc.last, acc.loc = e.Position, h, r.Loc
 
 	if len(a.want) == 0 {
 		a.fail(3, "an entry that no order asked for")
@@ -484,18 +506,28 @@ func (a *auditor) exactFee(x, y *account) int64 {
 	return t.Maximum
 }
 
-func (a *auditor) expired(b []byte) {
-	if len(b) != len(ID{}) {
-		a.fail(1, "broken record")
+// end checks the record that closes a hold. Without an order before it, only
+// the time limit can have closed the hold.
+func (a *auditor) end(b []byte) {
+	e, err := DecodeEnded(b)
+	if err != nil {
+		a.fail(1, "%v", err)
 		return
 	}
-	h, ok := a.holds[ID(b)]
-	if !ok || h.order.HoldUntil > a.batch.UTCms {
-		a.fail(3, "a hold expired that should not")
-		return
+	if a.ended == nil {
+		h, ok := a.holds[e.Txn]
+		if !ok || h.order.HoldUntil > a.batch.UTCms {
+			a.fail(3, "a hold expired that should not")
+			return
+		}
+		delete(a.holds, e.Txn)
+		a.txns[e.Txn] = payment{}
+		a.ended = &Ended{Txn: e.Txn, UTCms: a.batch.UTCms, State: Expired, Digest: h.order.Digest().Short()}
 	}
-	delete(a.holds, ID(b))
-	a.txns[ID(b)] = payment{}
+	if e != *a.ended {
+		a.fail(3, "the end of a hold differs from its order")
+	}
+	a.ended = nil
 }
 
 func (a *auditor) finish() {

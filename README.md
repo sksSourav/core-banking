@@ -1,4 +1,4 @@
-# Core Banking software, version 0.1
+# Core Banking software, version 0.2 (in work)
 
 A small, working version of the ledger core and payment flow from the book. It is one program with no outside libraries.
 
@@ -16,7 +16,25 @@ go build ./cmd/corebank
 
 On the web page, open two accounts, give them test money, and pay from one to the other.
 
-## What works in 0.1
+## The core database
+
+It is made for one job, so it can do that job fast and cannot do anything else. A data folder holds four parts:
+
+| Part | Folder | How it works |
+| --- | --- | --- |
+| Ledger | `ledger` | Every entry, in files that only grow. A file is sealed at 1 GB and never written again. |
+| Proof | `ledger`, beside the entries | The signature of every order, so an auditor can check who asked for each debit. |
+| Accounts | memory and `snapshots` | One small record for each account. A signed snapshot goes to disk every five minutes. |
+| Number index | `index` | Finds any old transaction number on disk. |
+
+- **The ledger files are the only truth.** You can delete `snapshots` and `index`; the server builds them again.
+- **No SQL, no change, no delete.** The core offers a few fixed requests: send an order, read an account, read its entries, read a checkpoint.
+- **A number is used only once, forever.** Each transaction number has its time inside and must be used within 10 minutes. After that the core refuses it as new, so it can forget it. The index still finds it, so a late repeat gets its first receipt.
+- **A quick start trusts the signed snapshot.** It does not read old files again. `corebank serve -full` and `corebank audit` read everything.
+
+Data folders of version 0.1 cannot be opened with 0.2. Both are for testing only.
+
+## What works
 
 | Part of the book | In the software |
 | --- | --- |
@@ -31,7 +49,7 @@ On the web page, open two accounts, give them test money, and pay from one to th
 | Own history | Holders can read and check their own entries against the public fingerprint |
 | Four logs | Kernel, os, database, application; one format, with a scanner |
 
-## What is not in 0.1
+## What is not in it yet
 
 - Copies on other servers, and safety level Global. One disk holds everything.
 - More than one shard, moving an account, sub-accounts.
@@ -44,36 +62,39 @@ On the web page, open two accounts, give them test money, and pay from one to th
 
 ## Where it differs from the book
 
-1. **The log keeps every signed order,** not only the entries. This lets an auditor prove that each debit was signed. It costs space: about 880 bytes per payment instead of 512.
+1. **The log keeps every signed order,** not only the entries. This lets an auditor prove that each debit was signed. It costs space: about 630 bytes per payment instead of 512.
 2. **All daily fees go to one fee account.** The book gives each account its own fee sub-account.
 3. **A correction has no fee.** Otherwise a full refund could fail because of the fee.
-4. **Own log instead of TigerBeetle.** The core and its log are about 1,000 lines, so one person can read them.
+4. **Own log instead of TigerBeetle.** The core, its files and its index are about 2,000 lines, so one person can read them.
 5. **Witnesses keep their own copy of the checkpoints** and raise an alarm if history changes. They do not sign yet, so the "five of seven" rule is missing.
 
 ## Measured speed
 
-`corebank bench` measures your own computer. These are two runs with 200,000 payments between 10,000 accounts, on a rented virtual server: 4 processor cores, Intel Xeon 2.8 GHz, Linux, one virtual disk.
+`corebank bench` measures your own computer. This table shows three runs of version 0.2 and two of version 0.1, all on the same rented virtual server: 4 processor cores, Intel Xeon 2.3 GHz with built-in hashing, Linux, one virtual disk. Each run had 200,000 payments between 10,000 accounts.
 
-| Test | Result |
-| --- | --- |
-| Ledger core in memory, one processor core | 309,000 to 329,000 payments per second |
-| The same, when everyone pays one shop | 356,000 to 361,000 per second |
-| Core with the permanent log, saved to disk | 145,000 to 147,000 per second |
-| Checking signatures, one processor core | about 14,000 per second |
-| Complete server, all four cores | 23,000 to 25,000 per second |
-| Through HTTP, with the client on the same computer | about 8,700 per second |
-| One payment on an idle server | about 0.4 milliseconds |
-| Audit, with every signature | 74,000 to 86,000 entries per second |
-| Processor time per payment | 0.14 to 0.15 milliseconds |
+| Test | Version 0.1 | Version 0.2 |
+| --- | --- | --- |
+| Core with the permanent log, saved to disk, one processor core | 455,000 to 458,000 payments per second | 569,000 to 579,000 |
+| Complete server, all four cores | 44,000 to 50,000 per second | 54,000 to 58,000 |
+| Through HTTP, client on the same computer | 16,000 to 18,000 per second | 22,000 to 23,000 |
+| Checking signatures, one processor core | about 25,000 per second | about 25,000 |
+| Audit, with every signature | 160,000 to 170,000 entries per second | 133,000 to 172,000 |
+| Space for one payment | 881 bytes | 627 bytes |
+| Restart after the test | reads everything | about 0.5 seconds |
+
+An older server without built-in hashing (Intel Xeon 2.8 GHz) reached about 145,000 payments per second in the first test with version 0.1. So the processor matters a lot.
+
+A snapshot of one million accounts stops payments for about 17 milliseconds.
 
 Checking signatures is the slowest part, not the ledger. It can be spread over many servers. Energy was not measured, because a virtual server cannot see its own power use. Copies to other servers will make each payment slower.
 
 ## Tests
 
-`go test ./...` runs all of them in about ten seconds.
+`go test ./...` runs all of them in about fifteen seconds.
 
 - 150,000 random steps, compared with a second, simple ledger after each step.
 - The program is killed 25 times while payments run. Every payment with a receipt must still be there.
+- Two days of payments and holds with small files, clean stops, crashes, and lost or damaged snapshots and indexes. Every order is sent again at the end and must get its first receipt.
 - The log is cut at every byte, and every byte is changed.
 - The disk fails during a write.
 - A dishonest operator changes a payment, leaves one out, creates secret money, or takes a fee that is too high. The audit must notice each one. A payment that was left out shows only with a receipt or a witness.
@@ -82,8 +103,9 @@ Not tested: a real power cut, many days of running, and Windows or macOS. The pr
 
 ## Known limits
 
-- All account data and transaction numbers stay in memory, so memory grows with history.
-- A restart reads the whole history again, at about 250,000 entries per second.
+- All accounts stay in memory, about 110 bytes each on disk and somewhat more in memory. Transaction numbers stay for about 16 minutes.
+- The audit program still keeps every transaction number in memory, so it needs a large computer for a long history.
+- The fee program reads the whole ledger for each day.
 - If the last batch on the disk is damaged before a checkpoint covers it, it looks like a crash. It is set aside in a file and the server warns. Checkpoints come every 10 seconds.
 - `init` puts all six keys in one folder. In real use they belong to different people.
 
@@ -118,8 +140,9 @@ corebank scan-logs -dir bank/logs
 | --- | --- |
 | `internal/format` | Byte layouts: entry, order, checkpoint, receipt |
 | `internal/ledger` | Ring 0: the rules and the balances |
-| `internal/store` | The permanent log |
-| `internal/node` | One shard: decide, save, answer, checkpoint |
+| `internal/store` | The ledger files |
+| `internal/index` | The number index on disk |
+| `internal/node` | One shard: decide, save, answer, checkpoint, snapshot |
 | `internal/audit` | The audit program; it does not use the ledger code |
 | `internal/fees` | The fee calculation |
 | `internal/logs` | The four logs and the scanner |

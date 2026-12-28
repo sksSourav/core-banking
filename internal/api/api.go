@@ -82,6 +82,12 @@ type Line struct {
 	Hash          Hash      `json:"hash"`
 }
 
+// Page is a part of a statement. Next is where the older part begins, or 0.
+type Page struct {
+	Lines []Line `json:"entries"`
+	Next  int64  `json:"next"`
+}
+
 // Entry rebuilds the ledger entry, so that a client can hash it again.
 func (l *Line) Entry(a AccountNo) Entry {
 	return Entry{Txn: l.Txn, Account: a, Corresponding: l.Corresponding, Related: l.Related, Position: l.Position,
@@ -106,7 +112,7 @@ type FeeAnswer struct {
 }
 
 // Version of the software.
-const Version = "0.1.0"
+const Version = "0.2.0-dev"
 
 // Handler gives all routes.
 func (s *Server) Handler() http.Handler {
@@ -326,8 +332,8 @@ func (s *Server) balance(w http.ResponseWriter, _ *http.Request, no AccountNo) {
 }
 
 func (s *Server) entries(w http.ResponseWriter, r *http.Request, no AccountNo) {
-	before, _ := strconv.ParseUint(r.URL.Query().Get("before"), 10, 64)
-	st, err := s.N.Statement(no, before, 100)
+	from, _ := strconv.ParseInt(r.URL.Query().Get("from"), 10, 64)
+	st, next, err := s.N.Statement(no, from, 100)
 	if err != nil {
 		s.refuse(w, ID{}, err)
 		return
@@ -337,7 +343,7 @@ func (s *Server) entries(w http.ResponseWriter, r *http.Request, no AccountNo) {
 		out = append(out, Line{e.Txn, e.Corresponding, e.Related, e.Position, e.UTCms, e.Amount, e.BalanceAfter,
 			e.FeeReserved, e.Code, e.FeeTable, e.Direction, e.Safety, e.Narration, e.Previous, e.Hash})
 	}
-	send(w, http.StatusOK, out)
+	send(w, http.StatusOK, Page{out, next})
 }
 
 func (s *Server) proof(w http.ResponseWriter, _ *http.Request, no AccountNo) {
@@ -363,7 +369,7 @@ func (s *Server) grant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	o := SignedOrder{Order: Order{Op: OpIssue, Role: RoleIssuers, Safety: Standard, Instance: s.N.G.Instance,
-		Txn: node.NewID(), Payee: q.Account, Amount: 100 * Micros, Code: CodeIssue, ValidUntil: s.N.Now() + 60_000}}
+		Txn: NewID(s.N.Now()), Payee: q.Account, Amount: 100 * Micros, Code: CodeIssue, ValidUntil: s.N.Now() + 60_000}}
 	o.Sign(0, s.Issuers[0])
 	o.Sign(1, s.Issuers[1])
 	rc, err := s.N.Submit(r.Context(), &o)

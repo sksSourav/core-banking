@@ -61,7 +61,8 @@ func (n *Node) seal(wait bool) {
 	if n.cpFailed.Load() {
 		return
 	}
-	seq, _, hash := n.log.Head()
+	head := n.log.Head()
+	seq, hash := head.Seq, head.Hash
 	if last := n.sealed.Load(); !wait && last != nil && last.Batch == seq {
 		return
 	}
@@ -91,7 +92,7 @@ func (n *Node) seal(wait bool) {
 		s.Sign(n.key)
 		b, _ := json.Marshal(s.Checkpoint)
 		_, err := n.cpFile.Write(append(b, '\n'))
-		if err == nil && !n.opt.NoSync {
+		if err == nil {
 			err = n.cpFile.Sync()
 		}
 		if err != nil {

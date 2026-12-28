@@ -38,6 +38,9 @@ var Codes = map[string]string{
 	"D2011": "a checkpoint could not be written",
 	"D2012": "a batch took over one second to save",
 	"D2013": "a stored entry could not be read",
+	"D2014": "a snapshot could not be used; more of the ledger was read instead",
+	"D2015": "a snapshot or an index file could not be written",
+	"D2016": "a snapshot was written",
 
 	"A3001": "a request was refused",
 	"A3002": "answers are slow", // not in 0.1

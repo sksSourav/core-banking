@@ -18,6 +18,7 @@ import (
 
 	"corebank/internal/auth"
 	. "corebank/internal/format"
+	"corebank/internal/index"
 	"corebank/internal/ledger"
 	"corebank/internal/logs"
 	"corebank/internal/store"
@@ -32,6 +33,7 @@ var (
 	ErrSignature = &ledger.Error{Code: "wrong_signature", Text: "the signature is missing or wrong"}
 	ErrBusy      = &ledger.Error{Code: "busy", Text: "too many orders are waiting; send the same order again"}
 	ErrStopped   = &ledger.Error{Code: "stopped", Text: "the server is stopping; send the same order again later"}
+	ErrPlace     = &ledger.Error{Code: "bad_place", Text: "this account has no entry at that place"}
 	ErrDisk      = &ledger.Error{Code: "unknown_outcome", Text: "the disk failed; send the same order again later to learn the outcome"}
 )
 
@@ -39,22 +41,35 @@ var (
 type Options struct {
 	Clock           func() int64 // UTC ms
 	CheckpointEvery time.Duration
-	NoSync          bool // for speed tests only
+	SnapshotEvery   time.Duration
+	SegmentSize     int64 // size at which a ledger file is sealed
+	Full            bool  // read the whole ledger again instead of starting from a snapshot
 	WrapFile        func(store.File) store.File
 	Log             *logs.Writer
 }
 
 // Node is a running shard.
 type Node struct {
-	G       Genesis
-	opt     Options
-	dir     string
-	key     ed25519.PrivateKey
-	lock    *os.File
-	log     *store.Log
-	core    *ledger.Core
-	offsets []int64 // file position of every entry
-	now     int64
+	G      Genesis
+	opt    Options
+	dir    string
+	key    ed25519.PrivateKey
+	lock   *os.File
+	log    *store.Log
+	core   *ledger.Core
+	index  *index.Index
+	reader *store.Log // reads old entries while the log is not open yet
+	now    int64
+
+	chunks    []*chunk // numbers that are not in the index yet, oldest first
+	forget    []index.Row
+	indexing  chan struct{} // holds one token while no index file is being written
+	indexed   chan *chunk
+	indexBad  atomic.Bool
+	snapping  chan struct{} // the same for snapshots
+	snapped   store.Cursor
+	lastSnap  time.Time
+	StartedAt Start
 
 	mu   sync.RWMutex
 	keys map[AccountNo]Hash
@@ -86,10 +101,16 @@ type job struct {
 }
 
 type outcome struct {
-	tx      ledger.Tx
-	account AccountNo
-	offs    [2]int64
-	err     error
+	tx    ledger.Tx
+	known bool
+	held  int64 // when the hold was made
+	err   error
+}
+
+// Start tells how much a start had to read.
+type Start struct {
+	FromSnapshot bool
+	Batches      uint64 // read after the snapshot
 }
 
 // Init creates a new, empty system and its keys.
@@ -100,7 +121,7 @@ func Init(dir, currency string, fees FeeTable, yearlyLimit int64, now int64) (*G
 	if err := os.MkdirAll(filepath.Join(dir, "keys"), 0o700); err != nil {
 		return nil, err
 	}
-	g := &Genesis{Format: 1, Instance: NewID(), Currency: currency, CreatedUTCms: now,
+	g := &Genesis{Format: 1, Instance: NewID(now), Currency: currency, CreatedUTCms: now,
 		YearlyIssueLimit: yearlyLimit, Fees: fees}
 	pub := map[string]Hash{}
 	for _, name := range KeyNames {
@@ -125,7 +146,7 @@ func Init(dir, currency string, fees FeeTable, yearlyLimit int64, now int64) (*G
 	if err != nil {
 		return nil, err
 	}
-	l, _, err := store.Open(LogPath(dir), Shard, func(*store.Batch) error { return errors.New("not empty") })
+	l, _, err := store.Open(LogPath(dir), Shard, store.Cursor{}, func(*store.Batch) error { return errors.New("not empty") })
 	if err != nil {
 		return nil, err
 	}
@@ -134,21 +155,11 @@ func Init(dir, currency string, fees FeeTable, yearlyLimit int64, now int64) (*G
 	if err := l.Commit(now); err != nil {
 		return nil, err
 	}
-	return g, SyncDir(dir)
+	return g, store.SyncDir(dir)
 }
 
-// SyncDir makes new file names safe against power loss, where the system can.
-func SyncDir(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	_ = d.Sync() // Windows cannot do this
-	return nil
-}
-
-// Open replays the log, checks it against the checkpoints and starts the shard.
+// Open loads the newest snapshot, carries out everything after it again, checks
+// it against the checkpoints and starts the shard.
 func Open(dir string, opt Options) (*Node, error) {
 	if opt.Clock == nil {
 		opt.Clock = func() int64 { return time.Now().UnixMilli() }
@@ -167,10 +178,18 @@ func Open(dir string, opt Options) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
+	if opt.SnapshotEvery == 0 {
+		opt.SnapshotEvery = 5 * time.Minute
+	}
+	if opt.SegmentSize == 0 {
+		opt.SegmentSize = store.SegmentSize
+	}
 	n := &Node{opt: opt, dir: dir, key: key, lock: lock, keys: map[AccountNo]Hash{},
 		jobs: make(chan *job, 2*maxBatch), quit: make(chan struct{}), done: make(chan struct{}),
-		sealing: make(chan struct{}, 1)}
+		sealing: make(chan struct{}, 1), snapping: make(chan struct{}, 1), indexing: make(chan struct{}, 1), indexed: make(chan *chunk, 4)}
 	n.sealing <- struct{}{}
+	n.snapping <- struct{}{}
+	n.indexing <- struct{}{}
 	if err := n.start(); err != nil {
 		var d *store.Damage
 		if errors.As(err, &d) {
@@ -181,6 +200,9 @@ func Open(dir string, opt Options) (*Node, error) {
 		}
 		if n.cpFile != nil {
 			n.cpFile.Close()
+		}
+		if n.index != nil {
+			n.index.Close()
 		}
 		lock.Close()
 		return nil, err
@@ -194,15 +216,49 @@ func (n *Node) start() error {
 	if err != nil {
 		return err
 	}
+	if n.opt.Full {
+		if err := os.RemoveAll(indexDir(n.dir)); err != nil {
+			return err
+		}
+	}
+	if n.index, err = index.Open(indexDir(n.dir)); err != nil {
+		return err
+	}
+	if n.reader, err = store.NewReader(LogPath(n.dir)); err != nil {
+		return err
+	}
+	defer func() { n.reader.Close(); n.reader = nil }()
+	if !n.opt.Full {
+		n.loadSnapshot()
+	}
+	// Numbers newer than the index must be read again, even before the snapshot.
+	covered := n.index.End()
+	from := covered
+	if n.snapped.Offset < from.Offset {
+		from = n.snapped
+	}
 	next := 0
-	l, torn, err := store.Open(LogPath(n.dir), Shard, func(b *store.Batch) error {
-		if err := n.replay(b); err != nil {
+	for next < len(cps) && cps[next].Batch <= from.Seq {
+		if cps[next].Batch == from.Seq && cps[next].BatchHash != from.Hash {
+			return n.otherHistory(cps[next].Number)
+		}
+		next++
+	}
+	l, torn, err := store.Open(LogPath(n.dir), Shard, from, func(b *store.Batch) error {
+		if b.Offset >= n.snapped.Offset {
+			n.StartedAt.Batches++
+			if err := n.replay(b, b.Offset >= covered.Offset); err != nil {
+				return err
+			}
+		} else if err := n.recall(b); err != nil {
+			return err
+		}
+		if err := n.indexNow(); err != nil {
 			return err
 		}
 		for next < len(cps) && cps[next].Batch == b.Seq {
 			if cps[next].BatchHash != b.Hash {
-				n.opt.Log.Write(logs.Critical, "D2002", "", map[string]any{"checkpoint": cps[next].Number})
-				return errors.New("the log does not match an earlier checkpoint: history was changed")
+				return n.otherHistory(cps[next].Number)
 			}
 			next++
 		}
@@ -212,9 +268,13 @@ func (n *Node) start() error {
 		return err
 	}
 	n.log = l
+	l.Limit = n.opt.SegmentSize
 	if next < len(cps) {
 		n.opt.Log.Write(logs.Critical, "D2002", "", map[string]any{"checkpoint": cps[next].Number})
 		return errors.New("the log ends before the last checkpoint: confirmed payments are missing")
+	}
+	if h := l.Head(); h.Offset < n.snapped.Offset || h.Offset < covered.Offset {
+		return errors.New("the log ends before the last snapshot: confirmed payments are missing")
 	}
 	if n.core == nil {
 		return errors.New("the log has no first record")
@@ -226,12 +286,15 @@ func (n *Node) start() error {
 		n.opt.Log.Write(logs.Warning, "D2009", "", nil)
 	}
 	if n.opt.WrapFile != nil {
-		l.F = n.opt.WrapFile(l.F)
+		l.Use(n.opt.WrapFile)
 	}
-	if n.opt.NoSync {
-		l.F = noSync{l.F}
-	}
-	seq, _, _ := l.Head()
+	n.now = max(n.now, l.Head().UTCms)
+	n.core.Each(func(a *ledger.Account) {
+		if a.Key != (Hash{}) {
+			n.keys[a.No] = a.Key
+		}
+	})
+	seq := l.Head().Seq
 	if len(cps) > 0 {
 		last := cps[len(cps)-1]
 		s := &Sealed{Checkpoint: last}
@@ -245,19 +308,24 @@ func (n *Node) start() error {
 	}
 	n.opt.Log.Write(logs.Info, "D2007", "", map[string]any{"batches": seq, "entries": n.core.Entries()})
 	n.seal(true)
+	n.lastSnap = time.Now()
 	return nil
 }
 
-type noSync struct{ store.File }
-
-func (noSync) Sync() error { return nil }
+func (n *Node) otherHistory(checkpoint uint64) error {
+	n.opt.Log.Write(logs.Critical, "D2002", "", map[string]any{"checkpoint": checkpoint})
+	return errors.New("the log does not match an earlier checkpoint: history was changed")
+}
 
 // replay carries out a stored batch again and compares every byte.
-func (n *Node) replay(b *store.Batch) error {
+func (n *Node) replay(b *store.Batch, keep bool) error {
 	bad := func(s string) error { return &store.Damage{Offset: b.Offset, Text: s} }
 	var expect [][EntrySize]byte
-	for _, r := range b.Records {
-		if len(expect) > 0 && r.Type != store.RecEntry {
+	var at int
+	var ended *Ended
+	for i := range b.Records {
+		r := &b.Records[i]
+		if ended != nil && r.Type != store.RecEnded || ended == nil && at < len(expect) && r.Type != store.RecEntry {
 			return bad("an entry is missing")
 		}
 		if (n.core == nil) != (r.Type == store.RecGenesis) {
@@ -268,47 +336,64 @@ func (n *Node) replay(b *store.Batch) error {
 			if err := json.Unmarshal(r.Data, &n.G); err != nil {
 				return bad("bad genesis record")
 			}
-			c, err := ledger.New(n.G)
+			c, err := ledger.New(n.G, old{n})
 			if err != nil {
 				return bad(err.Error())
 			}
 			n.core = c
-			n.keys[n.G.FeeAccount] = n.G.OperatorKey
-		case store.RecOrder:
-			s, err := DecodeSignedOrder(r.Data)
+		case store.RecOrder, store.RecPay:
+			s, err := b.Order(i, n.G.Instance)
 			if err != nil {
 				return bad(err.Error())
 			}
+			at = 0
 			if expect, err = n.core.Apply(&s.Order, s.Digest(), b.UTCms); err != nil {
 				return bad("an order that must be refused: " + err.Error())
 			}
-			if s.Op == OpOpen {
-				n.keys[n.opened(s.Txn)] = s.PublicKey
+			if e, ok := n.core.Ended(); ok {
+				ended = &e
 			}
 		case store.RecEntry:
-			if len(expect) == 0 || !bytes.Equal(r.Data, expect[0][:]) {
+			previous, raw, err := r.Entry()
+			if err != nil || at >= len(expect) || !bytes.Equal(raw, expect[at][:]) || previous != n.core.Previous(at) {
 				return bad("an entry does not follow from its order")
 			}
-			expect = expect[1:]
-			n.offsets = append(n.offsets, r.Offset)
-		case store.RecExpired:
-			if len(r.Data) != len(ID{}) || n.core.Expire(ID(r.Data), b.UTCms) != nil {
-				return bad("a hold expired that should not")
+			n.core.Placed(at, r.Loc)
+			if at++; at == 1 {
+				e, _, _ := DecodeEntry(raw)
+				n.finished(e.Txn, keep)
+			}
+		case store.RecEnded:
+			x, err := DecodeEnded(r.Data)
+			if err != nil {
+				return bad(err.Error())
+			}
+			if ended == nil { // no order asked for it, so the time limit did
+				expect, at = nil, 0
+				if n.core.Expire(x.Txn, b.UTCms) != nil {
+					return bad("a hold expired that should not")
+				}
+				e, _ := n.core.Ended()
+				ended = &e
+			}
+			if x != *ended {
+				return bad("the end of a hold does not follow from its order")
+			}
+			ended = nil
+			if x.State != Done {
+				n.core.PlacedEnd(r.Loc)
+				n.finished(x.Txn, keep)
 			}
 		default:
 			return bad("unknown record")
 		}
 	}
-	if len(expect) > 0 {
+	if at < len(expect) || ended != nil {
 		return bad("an entry is missing")
 	}
 	n.now = b.UTCms
+	n.batchEnd(b.End)
 	return nil
-}
-
-func (n *Node) opened(id ID) AccountNo {
-	t, _ := n.core.Tx(id)
-	return n.core.Number(t.Payer)
 }
 
 // --- The deciding goroutine ---
@@ -355,6 +440,10 @@ func (n *Node) run() {
 		if time.Since(n.lastSeal) >= n.opt.CheckpointEvery {
 			n.seal(false)
 		}
+		if time.Since(n.lastSnap) >= n.opt.SnapshotEvery {
+			n.snapshot(false)
+		}
+		n.keepIndex()
 	}
 }
 
@@ -369,28 +458,31 @@ func (n *Node) decide(batch []*job) bool {
 		if n.core.Expire(id, n.now) != nil {
 			break
 		}
-		n.log.Add(store.RecExpired, id[:])
+		RecordEnd(n.core, n.log)
+		n.finished(id, true)
 	}
 	for _, j := range batch {
 		if j.order == nil {
 			continue
 		}
 		entries, err := n.core.Apply(&j.order.Order, j.digest, n.now)
-		if err != nil && err != ledger.ErrRepeat {
-			j.out.err = err
-			continue
-		}
 		if err == nil {
-			n.log.AddOrder(j.order)
-			for i := range entries {
-				n.offsets = append(n.offsets, n.log.Add(store.RecEntry, entries[i][:]))
+			Record(n.core, n.log, j.order, entries)
+			n.finished(j.order.Txn, true)
+			if j.order.Op == OpFee { // the core does not remember fee numbers
+				j.out.tx, j.out.known = ledger.Tx{State: Done, Loc: n.core.LastLoc()}, true
+				continue
 			}
 		}
-		j.out = n.outcome(j.order.Txn)
+		id := j.order.Txn
 		j.out.err = err
+		j.out.tx, j.out.known = n.core.Tx(id)
+		if h, open := n.core.Hold(id); open {
+			j.out.held = h.UTCms
+		}
 		if err == nil && j.order.Op == OpOpen {
 			n.mu.Lock()
-			n.keys[j.out.account] = j.order.PublicKey
+			n.keys[n.core.Newest()] = j.order.PublicKey
 			n.mu.Unlock()
 		}
 	}
@@ -405,6 +497,7 @@ func (n *Node) decide(batch []*job) bool {
 	if d := time.Since(start); d > time.Second {
 		n.opt.Log.Write(logs.Warning, "D2012", "", map[string]any{"ms": d.Milliseconds()})
 	}
+	n.batchEnd(n.log.Head())
 	for _, j := range batch {
 		if j.view != nil {
 			j.view(n.core)
@@ -414,16 +507,25 @@ func (n *Node) decide(batch []*job) bool {
 	return true
 }
 
-func (n *Node) outcome(id ID) (o outcome) {
-	t, _ := n.core.Tx(id)
-	o.tx, o.account = t, n.core.Number(t.Payer)
-	if t.Entry > 0 {
-		o.offs[0] = n.offsets[t.Entry-1]
-		if t.Two {
-			o.offs[1] = n.offsets[t.Entry]
-		}
+// Record writes what the core just decided into the open batch. A replay and the
+// tests depend on exactly this order.
+func Record(c *ledger.Core, l *store.Log, s *SignedOrder, entries [][EntrySize]byte) {
+	l.AddOrder(s)
+	if _, ok := c.Ended(); ok {
+		RecordEnd(c, l)
 	}
-	return o
+	for i := range entries {
+		c.Placed(i, l.AddEntry(&entries[i], c.Previous(i)))
+	}
+}
+
+// RecordEnd writes the end of a hold.
+func RecordEnd(c *ledger.Core, l *store.Log) {
+	e, _ := c.Ended()
+	b := e.Encode()
+	if loc := l.Add(store.RecEnded, b[:]); e.State != Done {
+		c.PlacedEnd(loc)
+	}
 }
 
 func (n *Node) refuseAll() {
@@ -481,20 +583,93 @@ func (n *Node) Submit(_ context.Context, s *SignedOrder) (*Receipt, error) {
 func (n *Node) decided(s *SignedOrder) (*Receipt, error) {
 	j := &job{order: s, digest: s.Digest(), reply: make(chan outcome, 1)}
 	o := n.send(j)
-	if o.err != nil && o.err != ledger.ErrRepeat {
-		return nil, o.err
+	switch o.err {
+	case nil:
+		return n.receipt(s, j.digest, o.tx, o.held)
+	case ledger.ErrRepeat, ledger.ErrReused, ledger.ErrNumber, ledger.ErrExpired, ledger.ErrNoHold:
+		return n.again(s, j.digest, o)
 	}
-	r := &Receipt{Txn: s.Txn, Order: j.digest, State: o.tx.State.String(), UTCms: o.tx.UTCms, Account: o.account, Repeated: o.err != nil}
-	for i, off := range o.offs {
-		if off == 0 {
-			continue
-		}
-		_, h, err := n.log.Entry(off)
+	return nil, o.err
+}
+
+// again answers an order that was perhaps carried out before, maybe long ago.
+func (n *Node) again(s *SignedOrder, digest Hash, o outcome) (*Receipt, error) {
+	tx := o.tx
+	if !o.known {
+		row, ok, err := n.index.Find(s.Txn)
 		if err != nil {
 			n.opt.Log.Write(logs.Critical, "D2013", s.Txn.String(), nil)
 			return nil, ErrDisk
 		}
-		r.Entries[i] = h
+		if !ok {
+			return nil, o.err
+		}
+		tx = ledger.Tx{Digest: row.Digest, Loc: row.Loc, State: Done}
+		if _, err := n.log.Ended(row.Loc); err == nil {
+			tx.State = Released // or expired; the receipt reads which
+		}
+	}
+	if s.Op == OpCommit || s.Op == OpRelease {
+		if tx.State == Held {
+			return nil, o.err
+		}
+		r, err := n.receipt(s, digest, tx, 0)
+		if err != nil {
+			return nil, err
+		}
+		by := r.Account
+		if tx.State != Done {
+			e, err := n.log.Ended(tx.Loc)
+			if err != nil {
+				return nil, ErrDisk
+			}
+			by = e.By
+		}
+		want := Done
+		if s.Op == OpRelease {
+			want = Released
+		}
+		if r.State != want.String() || by != s.Account {
+			return nil, ledger.ErrNoHold
+		}
+		r.Repeated = true
+		return r, nil
+	}
+	if tx.Digest != digest.Short() {
+		return nil, ledger.ErrReused
+	}
+	r, err := n.receipt(s, digest, tx, o.held)
+	if err == nil {
+		r.Repeated = true
+	}
+	return r, err
+}
+
+// receipt reads the result back from the disk and signs it.
+func (n *Node) receipt(s *SignedOrder, digest Hash, tx ledger.Tx, held int64) (*Receipt, error) {
+	r := &Receipt{Txn: s.Txn, Order: digest, State: tx.State.String(), UTCms: held, Account: s.Account}
+	fail := func() (*Receipt, error) {
+		n.opt.Log.Write(logs.Critical, "D2013", s.Txn.String(), nil)
+		return nil, ErrDisk
+	}
+	switch tx.State {
+	case Done:
+		e, h, _, err := n.log.Entry(tx.Loc)
+		if err != nil || e.Txn != s.Txn {
+			return fail()
+		}
+		r.UTCms, r.Account, r.Entries[0] = e.UTCms, e.Account, h
+		if e.Direction == Debit {
+			if e, r.Entries[1], _, err = n.log.Entry(tx.Loc + store.EntryStep); err != nil || e.Txn != s.Txn {
+				return fail()
+			}
+		}
+	case Released, Expired:
+		e, err := n.log.Ended(tx.Loc)
+		if err != nil || e.Txn != s.Txn {
+			return fail()
+		}
+		r.UTCms, r.State = e.UTCms, e.State.String()
 	}
 	r.Sign(n.key)
 	return r, nil
@@ -519,27 +694,26 @@ type StatementLine struct {
 	Hash Hash
 }
 
-// Statement gives entries of one account, newest first, below position before.
-func (n *Node) Statement(a AccountNo, before uint64, limit int) ([]StatementLine, error) {
-	var offs []int64
-	err := n.View(func(c *ledger.Core) {
-		for _, i := range c.History(a, before, limit) {
-			offs = append(offs, n.offsets[i])
-		}
-	})
-	if err != nil {
-		return nil, err
-	}
-	out := make([]StatementLine, 0, len(offs))
-	for _, off := range offs {
-		e, h, err := n.log.Entry(off)
+// Statement gives entries of one account, newest first. It begins at the newest
+// entry, or at a place that an earlier call gave as next. next is 0 at the end.
+func (n *Node) Statement(a AccountNo, from int64, limit int) (out []StatementLine, next int64, err error) {
+	if from == 0 {
+		err = n.View(func(c *ledger.Core) {
+			x, _ := c.Account(a)
+			from = x.Loc
+		})
 		if err != nil {
-			n.opt.Log.Write(logs.Critical, "D2013", "", nil)
-			return nil, err
+			return nil, 0, err
 		}
-		out = append(out, StatementLine{e, h})
 	}
-	return out, nil
+	for from != 0 && len(out) < limit {
+		e, h, previous, err := n.log.Entry(from)
+		if err != nil || e.Account != a {
+			return nil, 0, ErrPlace
+		}
+		out, from = append(out, StatementLine{e, h}), previous
+	}
+	return out, from, nil
 }
 
 // Now is the server's UTC time in ms.
@@ -552,8 +726,12 @@ func (n *Node) Close() {
 		<-n.done
 		if !n.log.Broken() {
 			n.seal(true)
+			n.snapshot(true)
 		}
 		<-n.sealing
+		<-n.snapping
+		<-n.indexing
+		n.index.Close()
 		n.log.Close()
 		n.cpFile.Close()
 		n.opt.Log.Write(logs.Info, "D2008", "", nil)
@@ -567,6 +745,9 @@ func (n *Node) Kill() {
 		close(n.quit)
 		<-n.done
 		<-n.sealing
+		<-n.snapping
+		<-n.indexing
+		n.index.Close()
 		n.log.Close()
 		n.cpFile.Close()
 		n.lock.Close()

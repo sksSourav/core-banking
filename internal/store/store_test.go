@@ -5,16 +5,18 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	. "corebank/internal/format"
 )
 
 func write(t *testing.T, path string, batches int) {
-	l, _, err := Open(path, 1, func(*Batch) error { return nil })
+	l, _, err := Open(path, 1, Cursor{}, func(*Batch) error { return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
 	for i := range batches {
-		l.Add(RecEntry, []byte{byte(i), 1, 2, 3})
-		l.Add(RecExpired, []byte{byte(i)})
+		l.Add(RecOrder, []byte{byte(i), 1, 2, 3})
+		l.Add(RecEnded, []byte{byte(i)})
 		if err := l.Commit(int64(i)); err != nil {
 			t.Fatal(err)
 		}
@@ -24,7 +26,7 @@ func write(t *testing.T, path string, batches int) {
 
 func count(path string) (int, string, error) {
 	n := 0
-	l, torn, err := Open(path, 1, func(*Batch) error { n++; return nil })
+	l, torn, err := Open(path, 1, Cursor{}, func(*Batch) error { n++; return nil })
 	if err == nil {
 		l.Close()
 	}
@@ -36,10 +38,10 @@ func TestTornAtEveryByte(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "log")
 	write(t, path, 3)
-	full, _ := os.ReadFile(path)
+	full, _ := os.ReadFile(segmentPath(path, 0))
 	size := len(full) / 3
 	for cut := range len(full) + 1 {
-		os.WriteFile(path, full[:cut], 0o600)
+		os.WriteFile(segmentPath(path, 0), full[:cut], 0o600)
 		n, torn, err := count(path)
 		if err != nil || n != cut/size || (torn != "") != (cut%size != 0) {
 			t.Fatalf("cut at %d: %d batches, torn %q, %v", cut, n, torn, err)
@@ -59,12 +61,12 @@ func TestTornAtEveryByte(t *testing.T) {
 func TestEveryChangedByte(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "log")
 	write(t, path, 3)
-	full, _ := os.ReadFile(path)
+	full, _ := os.ReadFile(segmentPath(path, 0))
 	size := len(full) / 3
 	for i := range full {
 		b := append([]byte{}, full...)
 		b[i] ^= 0x40
-		os.WriteFile(path, b, 0o600)
+		os.WriteFile(segmentPath(path, 0), b, 0o600)
 		n, torn, err := count(path)
 		var d *Damage
 		if i < 2*size {
@@ -95,14 +97,14 @@ func TestDiskFailureStopsTheLog(t *testing.T) {
 	for _, failSync := range []bool{false, true} {
 		path := filepath.Join(t.TempDir(), "log")
 		write(t, path, 2)
-		l, _, _ := Open(path, 1, func(*Batch) error { return nil })
-		good := l.F
-		l.F = badDisk{good, failSync}
-		l.Add(RecEntry, []byte("x"))
+		l, _, _ := Open(path, 1, Cursor{}, func(*Batch) error { return nil })
+		good := l.f
+		l.f = badDisk{good, failSync}
+		l.Add(RecOrder, []byte("x"))
 		if l.Commit(9) == nil {
 			t.Fatal("a failed write was confirmed")
 		}
-		l.F = good // even if the disk works again
+		l.f = good // even if the disk works again
 		if l.Commit(9) == nil {
 			t.Fatal("the log went on after a disk error")
 		}
@@ -110,5 +112,80 @@ func TestDiskFailureStopsTheLog(t *testing.T) {
 		if n, _, err := count(path); err != nil || n < 2 {
 			t.Fatal("confirmed batches lost", n, err)
 		}
+	}
+}
+
+func TestManyFiles(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "log")
+	l, _, err := Open(path, 1, Cursor{}, func(*Batch) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Limit = 2000
+	var locs []int64
+	var marks []Cursor
+	previous := int64(0)
+	for i := range 50 {
+		e := Entry{Txn: ID{byte(i + 1)}, Account: MakeAccountNo(5), Position: uint64(i + 1), Direction: Debit}
+		var b [EntrySize]byte
+		e.Encode(&b)
+		previous = l.AddEntry(&b, previous)
+		if x, ok := l.OwnEntry(previous); !ok || x != e {
+			t.Fatal("an entry of the open batch was not found")
+		}
+		if _, _, _, err := l.Entry(previous); err == nil {
+			t.Fatal("an entry was readable before it was saved")
+		}
+		locs, marks = append(locs, previous), append(marks, l.Head())
+		if err := l.Commit(int64(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if l.Files() < 5 {
+		t.Fatal("files were not sealed", l.Files())
+	}
+	check := func(l *Log) {
+		t.Helper()
+		for i, loc := range locs {
+			e, _, p, err := l.Entry(loc)
+			if err != nil || e.Position != uint64(i+1) || (i > 0 && p != locs[i-1]) {
+				t.Fatal("entry", i, err)
+			}
+			if _, _, _, err := l.Entry(loc + 1); err == nil {
+				t.Fatal("a wrong place gave an entry")
+			}
+		}
+	}
+	check(l)
+	l.Close()
+	for i, m := range marks { // reading can begin between any two batches
+		n := 0
+		l, torn, err := Open(path, 1, m, func(*Batch) error { n++; return nil })
+		if err != nil || torn != "" || n != 50-i {
+			t.Fatal(i, n, torn, err)
+		}
+		check(l)
+		l.Close()
+	}
+	segs, _ := segments(path)
+	st, _ := os.Stat(segs[1].path)
+	if st.Mode().Perm()&0o200 != 0 {
+		t.Error("a sealed file can still be written")
+	}
+	// Damage in a sealed file, a shorter one, and a missing one.
+	data, _ := os.ReadFile(segs[2].path)
+	put := func(b []byte) { os.Chmod(segs[2].path, 0o600); os.WriteFile(segs[2].path, b, 0o600) }
+	var d *Damage
+	bad := append([]byte{}, data...)
+	bad[len(bad)-1] ^= 1
+	for name, b := range map[string][]byte{"changed": bad, "shorter": data[:len(data)-1]} {
+		put(b)
+		if _, _, err := count(path); !errors.As(err, &d) {
+			t.Error(name, "sealed file was accepted:", err)
+		}
+	}
+	os.Remove(segs[2].path)
+	if _, _, err := count(path); !errors.As(err, &d) {
+		t.Error("a missing file was accepted:", err)
 	}
 }

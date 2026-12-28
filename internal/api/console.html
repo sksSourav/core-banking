@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Core Banking 0.1</title>
+<title>Core Banking 0.2</title>
 <style>
 :root{--bg:#f6f5f1;--card:#fff;--ink:#1c2430;--soft:#5d6675;--line:#dcd9d0;--main:#0b5d53;--on:#fff;--bad:#a3271d;--good:#0b5d53}
 @media(prefers-color-scheme:dark){:root{--bg:#14181d;--card:#1d232b;--ink:#eceff3;--soft:#a2acb9;--line:#343c47;--main:#5cc4b3;--on:#0c1a18;--bad:#ff9d90;--good:#5cc4b3}}
@@ -34,7 +34,7 @@ td.r,th.r{text-align:right;font-variant-numeric:tabular-nums}
 </style>
 </head>
 <body><main>
-<h1>Core Banking 0.1</h1>
+<h1>Core Banking 0.2</h1>
 <p class="soft">Test server. The money here has no value.</p>
 <p class="warn soft">Names and keys stay in this browser. The server sees only account numbers and signatures.</p>
 <section class="facts" aria-label="System">
@@ -66,7 +66,7 @@ const parse=t=>{const m=/^(\d{1,12})(?:\.(\d{1,6}))?$/.exec(t.trim());if(!m)thro
 const say=(t,bad)=>{$("say").textContent=t;$("say").className=bad?"bad":"good"};
 const spaced=n=>n.replace(/(\d{4})(?=\d)/g,"$1 ");
 const nameOf=n=>(accs.find(a=>a.no===n)||{}).name;
-const newID=()=>hex(crypto.getRandomValues(new Uint8Array(16)));
+const newID=()=>{const b=crypto.getRandomValues(new Uint8Array(16)),t=BigInt(info.utc_ms+Date.now()-info.at);for(let i=0;i<6;i++)b[i]=Number(t>>BigInt(40-8*i)&255n);b[6]=112|b[6]&15;b[8]=128|b[8]&63;return hex(b)};
 async function call(path,opt){const r=await fetch(path,opt),j=await r.json();if(!r.ok)throw Error("Refused: "+j.message);return j}
 function encode(o){const b=new Uint8Array(224),v=new DataView(b.buffer),t=new TextEncoder();
  b.set(t.encode("CBO1"));b[4]=o.op;b[5]=o.role;b[6]=o.safety;b.set(bytes(o.instance),8);b.set(bytes(o.txn),24);
@@ -99,7 +99,7 @@ function draw(){$("accounts").replaceChildren(...accs.map((a,i)=>{const b=el("bu
  $("holds").replaceChildren(...holds.map(h=>{const d=el("div","","hold");d.append(el("span",`Reserved: ${money(h.amount)} from ${nameOf(h.from)} to ${nameOf(h.to)||spaced(h.to)}`));
  const add=(t,op,who)=>{const b=el("button",t);b.type="button";b.onclick=()=>act(async()=>{await order(accs.find(a=>a.no===who),{op,txn:h.txn,account:who});holds=holds.filter(x=>x!==h);await save();return op===4?"Paid.":"Declined. The money is free again."});d.append(b)};
  add("Complete (payer)",4,h.from);if(nameOf(h.to))add("Decline (receiver)",5,h.to);return d}))}
-async function statement(a){$("sttitle").textContent="Statement of "+a.name;const l=await read(a,"/entries");
+async function statement(a){$("sttitle").textContent="Statement of "+a.name;const l=(await read(a,"/entries")).entries;
  $("st").replaceChildren(...l.map(e=>{const r=el("tr");r.append(el("td",e.position,"r"),el("td",new Date(e.utc_ms).toISOString().slice(0,19).replace("T"," ")),el("td",codes[e.code]||e.code),
  el("td",e.corresponding?nameOf(e.corresponding)||spaced(e.corresponding):"","num"),el("td",(["","−","+"][e.direction])+money(e.amount),"r"),el("td",money(e.balance_after),"r"),el("td",e.hash.slice(0,12)+"…","num"));return r}))}
 function fee(){const t=info.genesis.fee_table,a=accs.find(x=>x.no===$("from").value),b=accs.find(x=>x.no===$("to").value.replace(/ /g,""));let s=`Highest fee per side: ${money(t.maximum/2)}.`;

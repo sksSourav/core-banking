@@ -118,16 +118,15 @@ func (c *Client) History(a AccountNo, k ed25519.PrivateKey) (lines []api.Line, p
 	if err = c.read(a, k, "/proof", &p); err != nil {
 		return nil, p, err
 	}
-	for before := uint64(0); ; {
-		var page []api.Line
-		if err = c.read(a, k, "/entries?before="+strconv.FormatUint(before, 10), &page); err != nil {
+	for from := int64(0); ; {
+		var page api.Page
+		if err = c.read(a, k, "/entries?from="+strconv.FormatInt(from, 10), &page); err != nil {
 			return nil, p, err
 		}
-		lines = append(lines, page...)
-		if len(page) == 0 || page[len(page)-1].Position <= 1 {
+		lines = append(lines, page.Lines...)
+		if from = page.Next; from == 0 {
 			break
 		}
-		before = page[len(page)-1].Position
 	}
 	return lines, p, c.check(a, lines, p)
 }
