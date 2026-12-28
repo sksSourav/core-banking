@@ -116,7 +116,7 @@ type FeeAnswer struct {
 }
 
 // Version of the software.
-const Version = "0.3.0-dev"
+const Version = "0.4.0-dev"
 
 // Handlers gives all routes twice. outer is for people: a server that does not
 // lead passes the request on. inner is for requests that were passed on; it never

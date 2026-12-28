@@ -203,6 +203,10 @@ func TestRandom(t *testing.T) {
 				o.Account, o.Payee = o.Payee, o.Account
 			}
 			want = o.Account == p.Payee && corrected[p.Txn]+o.Amount <= p.Amount && free(o.Account) >= o.Amount
+		case k < 84:
+			o.Op, o.Role, o.Safety, o.Account, o.Code, o.Narration = OpMark, RoleCustomers, Standard, pick(), CodeLinked+uint32(r.IntN(2)), Hash{byte(seq), 1}
+			_, exists := c.Account(o.Account)
+			want = exists && o.Account != g.IssuanceAccount && o.Account != g.FeeAccount && o.Code == CodeLinked
 		case k < 92:
 			a := pick()
 			day := DayOf(now) - r.Int64N(4)
@@ -320,7 +324,7 @@ func TestRandom(t *testing.T) {
 			}
 		}
 	}
-	for _, op := range []Op{OpOpen, OpPay, OpHold, OpCommit, OpRelease, OpIssue, OpFee} {
+	for _, op := range []Op{OpOpen, OpPay, OpHold, OpCommit, OpRelease, OpIssue, OpFee, OpMark} {
 		if accepted[op] < 10 {
 			t.Errorf("operation %d was hardly tested: %d", op, accepted[op])
 		}
@@ -387,6 +391,23 @@ func TestRefusals(t *testing.T) {
 	try(ErrBadOrder, func(o *Order) { o.Op = 99 })
 	try(ErrHoldTime, func(o *Order) { o.Op, o.HoldUntil = OpHold, now+MaxHoldMs+1 })
 	try(nil, func(o *Order) {})
+	mark := func(want error, change func(*Order)) {
+		t.Helper()
+		try(want, func(o *Order) {
+			*o = Order{Op: OpMark, Role: RoleCustomers, Safety: Standard, Txn: o.Txn, Account: a, Code: CodeChanged, Narration: Hash{1}}
+			change(o)
+		})
+	}
+	mark(nil, func(o *Order) {})
+	mark(ErrBadOrder, func(o *Order) { o.Role = 0 })
+	mark(ErrBadOrder, func(o *Order) { o.Role = RoleCourt })
+	mark(ErrBadOrder, func(o *Order) { o.Amount = 1 })
+	mark(ErrBadOrder, func(o *Order) { o.Payee = b })
+	mark(ErrBadOrder, func(o *Order) { o.Narration = Hash{} })
+	mark(ErrCode, func(o *Order) { o.Code = CodePayment })
+	mark(ErrNoAccount, func(o *Order) { o.Account = g.FeeAccount })
+	mark(ErrNoAccount, func(o *Order) { o.Account = g.IssuanceAccount })
+	try(ErrCode, func(o *Order) { o.Code = CodeLinked }) // a payment cannot look like a mark
 	o := pay
 	o.Txn, o.Instance = id(), ID{8}
 	if _, err := c.Apply(&o, o.Digest(), now); err != ErrInstance {

@@ -99,7 +99,12 @@ func Audit(dir, coreLedger string) (*Report, error) {
 		return nil, err
 	}
 
-	rows, err := db.Query(`SELECT e.position, account_no, customer_id, utc_ms, transaction_code, narration_hash, previous_hash, entry_hash,
+	t, err := db.Begin() // one moment for everything that is read below
+	if err != nil {
+		return nil, err
+	}
+	defer t.Rollback()
+	rows, err := t.Query(`SELECT e.position, account_no, customer_id, utc_ms, transaction_code, narration_hash, previous_hash, entry_hash,
 		coalesce(salt, x''), coalesce(detail, ''), coalesce(state, '')
 		FROM customer_entry e LEFT JOIN mark m USING (position) LEFT JOIN order_out o ON o.transaction_no = m.transaction_no ORDER BY e.position`)
 	if err != nil {
@@ -109,6 +114,7 @@ func Audit(dir, coreLedger string) (*Report, error) {
 	var last Line
 	var lastHash Hash
 	owner := map[AccountNo]ID{}
+	rights := map[ID]string{} // who may act, as the last line of each customer says
 	for rows.Next() {
 		var l line
 		var no, detail string
@@ -139,6 +145,7 @@ func Audit(dir, coreLedger string) (*Report, error) {
 		} else if owner[l.Account] != l.Customer {
 			bad("line %d is about an account of another customer", l.Position)
 		}
+		rights[l.Customer] = detail
 		l.mark = markHash(salt, h)
 		last, lastHash = l.Line, h
 		lines = append(lines, l)
@@ -146,6 +153,17 @@ func Audit(dir, coreLedger string) (*Report, error) {
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+
+	for id, said := range rights {
+		who, err := mayActNow(t, id)
+		if err != nil {
+			return nil, err
+		}
+		if detailOf(who) != said {
+			bad("the people who may act for customer %s are not those in the ledger", id)
+		}
+	}
+	t.Rollback()
 
 	// What the core got in the meantime.
 	if err := read(true); err != nil {
@@ -172,7 +190,7 @@ func Audit(dir, coreLedger string) (*Report, error) {
 		}
 	}
 	if extra > 0 {
-		bad("%d marks in the core have no line in the customer ledger", extra)
+		bad("marks in the core without a line in the customer ledger: %d", extra)
 	}
 	r.Lines, r.Accounts, r.Unlinked = len(lines), len(owner), open-len(owner)
 	r.OK = len(r.Findings) == 0

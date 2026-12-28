@@ -169,6 +169,26 @@ func TestSignatures(t *testing.T) {
 	x.Role = RoleCourt
 	x.Sign(0, w.keys["court"])
 	refuse("court makes an ordinary payment", x)
+
+	m := SignedOrder{Order: w.base(OpMark)}
+	m.Role, m.Safety, m.Account, m.Code, m.Narration = RoleCustomers, Standard, a.no, CodeLinked, Hash{1}
+	m.Sign(0, a.key)
+	refuse("a person writes a mark", m)
+	m.Sign(0, w.keys["operator"])
+	refuse("the operator writes a mark", m)
+	m.Sign(0, w.keys["customers"])
+	marked := w.must(m)
+	w.n.Close() // a mark survives a restart and can be asked for again
+	w.open()
+	if again := w.must(m); again.Sig != marked.Sig {
+		t.Error("the same mark was written twice")
+	}
+	x = w.pay(a, b, Micros)
+	x.Sign(0, w.keys["customers"])
+	refuse("the customer layer makes a payment", x)
+	x.Role = RoleCustomers
+	x.Sign(0, w.keys["customers"])
+	refuse("the customer layer makes a payment with its role", x)
 	w.n.Close()
 	if r := w.audit(w.dir, nil); !r.OK {
 		t.Fatalf("%+v", r.Findings)
@@ -513,6 +533,10 @@ func TestDishonestOperator(t *testing.T) {
 	steal := w.pay(a, b, Micros)
 	steal.Sign(0, w.keys["operator"])
 	expect("an unsigned payment", w.forge(nil, forgeOrder(steal)), 6, nil)
+	mark := SignedOrder{Order: w.base(OpMark)}
+	mark.Role, mark.Safety, mark.Account, mark.Code, mark.Narration = RoleCustomers, Standard, a.no, CodeLinked, Hash{1}
+	mark.Sign(0, w.keys["operator"])
+	expect("a mark that the customer layer did not send", w.forge(nil, forgeOrder(mark)), 6, nil)
 
 	expect("an entry nobody asked for", w.forge(nil, func(c *ledger.Core, l *store.Log, now int64) {
 		x, _ := c.Account(b.no)

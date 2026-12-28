@@ -420,6 +420,10 @@ func TestChangedLedger(t *testing.T) {
 			_, err := db.Exec(free + `DELETE FROM mark; DELETE FROM customer_entry`)
 			return err
 		},
+		"a stranger may act": func(db *sql.DB) error {
+			_, err := db.Exec(`INSERT INTO may_act (customer_id, actor_id, role, from_ms) VALUES (?, ?, 'member', 1)`, anna.id[:], ravi.id[:])
+			return err
+		},
 		"other detail": func(db *sql.DB) error {
 			_, err := db.Exec(`UPDATE mark SET detail = '{}'`)
 			return err

@@ -616,6 +616,11 @@ func (s *Service) changed(t *sql.Tx, customer ID, code uint32, now int64) error 
 	return nil
 }
 
+func detailOf(who []Actor) string {
+	b, _ := json.Marshal(map[string]any{"may_act": who})
+	return string(b)
+}
+
 // addLine writes one line of the customer ledger and saves the order for its
 // mark, both in the same transaction.
 func (s *Service) addLine(t *sql.Tx, no AccountNo, customer ID, code uint32, now int64) error {
@@ -623,10 +628,10 @@ func (s *Service) addLine(t *sql.Tx, no AccountNo, customer ID, code uint32, now
 	if err != nil {
 		return err
 	}
-	detail, _ := json.Marshal(map[string]any{"may_act": who})
+	detail := detailOf(who)
 	salt := make([]byte, 32)
 	rand.Read(salt)
-	l := Line{Position: 1, Account: no, Customer: customer, UTCms: now, Code: code, Narration: detailHash(salt, string(detail))}
+	l := Line{Position: 1, Account: no, Customer: customer, UTCms: now, Code: code, Narration: detailHash(salt, detail)}
 	var last int64
 	var hash []byte
 	switch err := t.QueryRow(`SELECT position, utc_ms, entry_hash FROM customer_entry ORDER BY position DESC LIMIT 1`).Scan(&l.Position, &last, &hash); {
@@ -646,7 +651,7 @@ func (s *Service) addLine(t *sql.Tx, no AccountNo, customer ID, code uint32, now
 	if err := saveOrder(t, o, now); err != nil {
 		return err
 	}
-	_, err = t.Exec(`INSERT INTO mark VALUES (?, ?, ?, ?)`, l.Position, salt, string(detail), o.Txn[:])
+	_, err = t.Exec(`INSERT INTO mark VALUES (?, ?, ?, ?)`, l.Position, salt, detail, o.Txn[:])
 	return err
 }
 

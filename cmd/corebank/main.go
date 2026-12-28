@@ -27,7 +27,7 @@ import (
 	"corebank/internal/node"
 )
 
-const usage = `corebank 0.3 - a small, immutable ledger core
+const usage = `corebank 0.4 - a small, immutable ledger core
 
 Try it
   corebank demo                    a complete story in a temporary folder
