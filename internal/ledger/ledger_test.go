@@ -220,10 +220,12 @@ func TestRandom(t *testing.T) {
 		case len(old) > 0:
 			o = old[len(old)-1]
 			if _, known := c.Tx(o.Txn); !known {
+				// The restart above forgot all numbers; a real node reads the recent ones
+				// again. So the core would rightly take this one as new.
+				if o.Txn.Fresh(now) && o.ValidUntil >= now {
+					continue
+				}
 				if _, err := c.Apply(&o, o.Digest(), now); err != ErrNumber && err != ErrExpired {
-					if o.Txn.Fresh(now) {
-						continue // the restart above forgot it, which a real node never does
-					}
 					t.Fatal("an old number was used again:", err)
 				}
 				continue

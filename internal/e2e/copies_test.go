@@ -137,6 +137,10 @@ func (g *group) start(id int) {
 	if err != nil {
 		g.t.Fatal(id, err)
 	}
+	g.t.Cleanup(func() { // Windows deletes no folder with open files
+		h.Kill()
+		o.Log.Close()
+	})
 	g.mu.Lock()
 	g.hosts[id], g.disks[id] = h, d
 	g.mu.Unlock()
