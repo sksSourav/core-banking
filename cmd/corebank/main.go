@@ -26,7 +26,7 @@ import (
 	"corebank/internal/node"
 )
 
-const usage = `corebank 0.1 - a small, immutable ledger core
+const usage = `corebank 0.2 - a small, immutable ledger core
 
 Try it
   corebank demo                    a complete story in a temporary folder
@@ -134,6 +134,9 @@ func cmdServe(args []string) error {
 	addr := f.String("addr", "127.0.0.1:8080", "address to listen on")
 	name := f.String("server", "core-1", "name of this server in the logs")
 	every := f.Duration("checkpoint", 10*time.Second, "time between checkpoints")
+	snap := f.Duration("snapshot", 5*time.Minute, "time between snapshots")
+	size := f.Int64("file-size", 1<<30, "bytes after which a ledger file is sealed")
+	full := f.Bool("full", false, "read the whole ledger again at the start, not only what is newer than the snapshot")
 	demo := f.Bool("demo", false, "give free test money to anyone; creates the system if needed")
 	if err := parse(f, args); err != nil {
 		return err
@@ -153,7 +156,7 @@ func cmdServe(args []string) error {
 		return err
 	}
 	defer app.Close()
-	n, err := node.Open(*data, node.Options{CheckpointEvery: *every, Log: db})
+	n, err := node.Open(*data, node.Options{CheckpointEvery: *every, SnapshotEvery: *snap, SegmentSize: *size, Full: *full, Log: db})
 	if err != nil {
 		return err
 	}
@@ -212,7 +215,7 @@ func cmdIssue(args []string) error {
 		return err
 	}
 	o := SignedOrder{Order: Order{Op: OpIssue, Role: RoleIssuers, Safety: Standard, Instance: c.G.Instance,
-		Txn: node.NewID(), Payee: a, Amount: v, Code: CodeIssue, ValidUntil: c.Now() + 60_000}}
+		Txn: NewID(c.Now()), Payee: a, Amount: v, Code: CodeIssue, ValidUntil: c.Now() + 60_000}}
 	for i, k := range []string{"issuer1", "issuer2"} {
 		key, err := node.LoadKey(node.KeyPath(*data, k))
 		if err != nil {
@@ -230,7 +233,7 @@ func cmdIssue(args []string) error {
 
 func cmdFees(args []string) error {
 	f := set("fees")
-	data := f.String("data", "corebank-data", "data folder, or a folder with a copy of ledger.log")
+	data := f.String("data", "corebank-data", "data folder, or a folder with a copy of the ledger folder")
 	key := f.String("key", "", "key file of this fee server")
 	url := f.String("url", "http://127.0.0.1:8080", "server")
 	day := f.String("day", "", "UTC day such as 2026-12-26 (default: yesterday)")
@@ -387,7 +390,7 @@ func readCheckpointFile(path string) ([]Checkpoint, error) {
 
 func cmdAudit(args []string) error {
 	f := set("audit")
-	data := f.String("data", "corebank-data", "data folder, or a folder with a copy of ledger.log")
+	data := f.String("data", "corebank-data", "data folder, or a folder with a copy of the ledger folder")
 	witness := f.String("witness", "", "file kept by a witness")
 	receipt := f.String("receipt", "", "file with a JSON list of receipts to check")
 	asJSON := f.Bool("json", false, "print the full report as JSON")

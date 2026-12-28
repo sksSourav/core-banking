@@ -158,18 +158,6 @@ func (a *AccountNo) UnmarshalText(b []byte) (err error) {
 	return err
 }
 
-// FeeTxn gives the only transaction number a fee for this account and day can
-// have, so charging one day twice is impossible.
-func FeeTxn(instance ID, a AccountNo, day int64) ID {
-	var b [6 + 16 + 16 + 8]byte
-	copy(b[:], "CBFEE1")
-	copy(b[6:], instance[:])
-	putAccount(b[22:], a)
-	binary.BigEndian.PutUint64(b[38:], uint64(day))
-	h := sha256.Sum256(b[:])
-	return ID(h[:16])
-}
-
 // AccountCandidate gives the n-th number to try for a new account. The number
 // depends only on the opening order, so replaying the log gives the same one.
 func AccountCandidate(instance, txn ID, key Hash, n uint32) AccountNo {

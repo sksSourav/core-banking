@@ -1,11 +1,18 @@
 package ledger
 
 import (
+	"encoding/binary"
 	"math/rand/v2"
 	"testing"
 
 	. "corebank/internal/format"
 )
+
+func number(now int64, seq uint32) ID {
+	id := NewID(now)
+	binary.BigEndian.PutUint32(id[12:], seq)
+	return id
+}
 
 func genesis() Genesis {
 	return Genesis{Format: 1, Instance: ID{9}, Currency: "TST", OperatorKey: Hash{1}, CourtKey: Hash{2},
@@ -13,6 +20,39 @@ func genesis() Genesis {
 		IssuanceAccount: MakeAccountNo(1), FeeAccount: MakeAccountNo(2),
 		Fees: FeeTable{Version: 1, Maximum: 100, Zones: []string{"a", "b"}, Km: [][]int64{{0, 9}, {9, 0}},
 			Bands: []Band{{MaxKm: 1, Staff: 11}}}}
+}
+
+// memory is a History that keeps everything. A place is 1 + the entry's index.
+type memory struct {
+	entries []Entry
+	ids     map[ID]int64
+}
+
+func (m *memory) Find(id ID) (int64, bool) { l, ok := m.ids[id]; return l, ok }
+func (m *memory) Entry(loc int64) (Entry, bool) {
+	if loc < 1 || loc > int64(len(m.entries)) {
+		return Entry{}, false
+	}
+	return m.entries[loc-1], true
+}
+
+// place does what the node does after every order.
+func (m *memory) place(c *Core, es [][EntrySize]byte) {
+	for i := range es {
+		e, _, err := DecodeEntry(es[i][:])
+		if err != nil {
+			panic(err)
+		}
+		if p := c.Previous(i); p > 0 && m.entries[p-1].Account != e.Account {
+			panic("wrong previous entry")
+		}
+		m.entries = append(m.entries, e)
+		loc := int64(len(m.entries))
+		if i == 0 {
+			m.ids[e.Txn] = loc
+		}
+		c.Placed(i, loc)
+	}
 }
 
 // model is a second, very simple ledger to compare with.
@@ -30,7 +70,8 @@ func TestRandom(t *testing.T) {
 	}
 	r := rand.New(rand.NewPCG(1, 2))
 	g := genesis()
-	c, err := New(g)
+	mem := &memory{ids: map[ID]int64{}}
+	c, err := New(g, mem)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +105,26 @@ func TestRandom(t *testing.T) {
 	}
 	free := func(a AccountNo) int64 { return m.balance[a] - m.held[a] - m.fees[a] }
 
-	for range steps {
+	for step := range steps {
+		if step%1000 == 999 { // like a restart: only the copy, the history and open holds survive
+			b := c.Copy().Encode()
+			n, err := Restore(g, mem, b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for id, x := range c.txns {
+				if x.State != Held && x.State != Done {
+					n.Remember(id, x) // the memory above only knows entries
+				}
+			}
+			c = n
+		} else if step%97 == 0 { // old numbers move to the history
+			for id, x := range c.txns {
+				if x.State == Done && !id.Fresh(now) {
+					c.Forget(id)
+				}
+			}
+		}
 		now += r.Int64N(60_000)
 		for {
 			id, ok := c.NextExpired(now)
@@ -84,7 +144,7 @@ func TestRandom(t *testing.T) {
 			}
 		}
 		seq++
-		o := Order{Instance: g.Instance, Txn: ID{byte(seq), byte(seq >> 8), byte(seq >> 16), 1}, ValidUntil: now + 1000}
+		o := Order{Instance: g.Instance, Txn: number(now, seq), ValidUntil: now + 1000}
 		want := true // what the model says
 		k := r.IntN(100)
 		switch {
@@ -148,20 +208,26 @@ func TestRandom(t *testing.T) {
 			day := DayOf(now) - r.Int64N(4)
 			for i, d := range c.days {
 				if r.IntN(2) == 0 {
-					a, day = c.accounts[i.account].No, i.day
-					o.First, o.Last, o.Count = d.first, d.last, d.count
+					a, day = c.accounts[i.Account].No, i.Day
+					o.First, o.Last, o.Count = d.First, d.Last, d.Count
 				}
 				break
 			}
 			o.Op, o.Role, o.Safety, o.Account, o.Payee, o.Code, o.Day = OpFee, RoleFeeServers, Standard, a, g.FeeAccount, CodeDailyFee, day
 			o.Txn, o.ValidUntil, o.Amount = FeeTxn(g.Instance, a, day), 0, r.Int64N(120)
 			res := m.perDay[a][day]
-			if _, exists := c.Tx(o.Txn); exists {
-				continue
-			}
 			want = res > 0 && day < DayOf(now) && o.Amount > 0 && o.Amount <= res && o.Count > 0
 		case len(old) > 0:
-			o = old[r.IntN(len(old))]
+			o = old[len(old)-1]
+			if _, known := c.Tx(o.Txn); !known {
+				if _, err := c.Apply(&o, o.Digest(), now); err != ErrNumber && err != ErrExpired {
+					if o.Txn.Fresh(now) {
+						continue // the restart above forgot it, which a real node never does
+					}
+					t.Fatal("an old number was used again:", err)
+				}
+				continue
+			}
 			if _, err := c.Apply(&o, o.Digest(), now); err != ErrRepeat {
 				t.Fatal("repeat was not recognised:", err)
 			}
@@ -185,6 +251,7 @@ func TestRandom(t *testing.T) {
 				t.Fatal("a refused order left an entry")
 			}
 		} else {
+			mem.place(c, es)
 			accepted[o.Op]++
 			var delta int64
 			for i := range es {
@@ -211,8 +278,7 @@ func TestRandom(t *testing.T) {
 			}
 			switch o.Op {
 			case OpOpen:
-				tx, _ := c.Tx(o.Txn)
-				nos = append(nos, c.Number(tx.Payer))
+				nos = append(nos, c.Newest())
 			case OpIssue:
 				o.Account = g.IssuanceAccount
 				move(o, false)
@@ -262,16 +328,17 @@ func TestRandom(t *testing.T) {
 
 func TestRefusals(t *testing.T) {
 	g := genesis()
-	c, _ := New(g)
+	mem := &memory{ids: map[ID]int64{}}
+	c, _ := New(g, mem)
 	now := int64(20_000) * DayMs
-	n := byte(0)
-	id := func() ID { n++; return ID{n} }
+	id := func() ID { return NewID(now) }
 	do := func(o Order) error {
 		o.Instance = g.Instance
 		if o.ValidUntil == 0 {
 			o.ValidUntil = now + 1
 		}
-		_, err := c.Apply(&o, o.Digest(), now)
+		es, err := c.Apply(&o, o.Digest(), now)
+		mem.place(c, es)
 		return err
 	}
 	open := func(k byte) AccountNo {
@@ -279,8 +346,7 @@ func TestRefusals(t *testing.T) {
 		if err := do(o); err != nil {
 			t.Fatal(err)
 		}
-		tx, _ := c.Tx(o.Txn)
-		return c.Number(tx.Payer)
+		return c.Newest()
 	}
 	a, b := open(1), open(2)
 	issue := Order{Op: OpIssue, Role: RoleIssuers, Safety: 1, Txn: id(), Payee: a, Amount: 1_000_000, Code: CodeIssue}
@@ -313,6 +379,9 @@ func TestRefusals(t *testing.T) {
 	try(ErrBadOrder, func(o *Order) { o.Role = RoleCourt })
 	try(ErrBadOrder, func(o *Order) { o.Day = 1 })
 	try(ErrBadOrder, func(o *Order) { o.Txn = ID{} })
+	try(ErrNumber, func(o *Order) { o.Txn = NewID(now - NumberPastMs - 1) })
+	try(ErrNumber, func(o *Order) { o.Txn = NewID(now + NumberFutureMs + 1) })
+	try(ErrNumber, func(o *Order) { o.Txn = FeeTxn(g.Instance, a, DayOf(now)-1) })
 	try(ErrBadOrder, func(o *Order) { o.Op = 99 })
 	try(ErrHoldTime, func(o *Order) { o.Op, o.HoldUntil = OpHold, now+MaxHoldMs+1 })
 	try(nil, func(o *Order) {})

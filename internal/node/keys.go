@@ -2,7 +2,6 @@ package node
 
 import (
 	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -46,12 +45,6 @@ func LoadKey(path string) (ed25519.PrivateKey, error) {
 	return ed25519.NewKeyFromSeed(seed), nil
 }
 
-// NewID gives a random transaction number.
-func NewID() (id ID) {
-	rand.Read(id[:])
-	return id
-}
-
 // DefaultFees is an example table. Every number in it is illustrative.
 func DefaultFees() FeeTable {
 	return FeeTable{
@@ -67,7 +60,9 @@ func DefaultFees() FeeTable {
 }
 
 // Files of a data folder.
-func LogPath(dir string) string        { return filepath.Join(dir, "ledger.log") }
+func LogPath(dir string) string        { return filepath.Join(dir, "ledger") }
+func indexDir(dir string) string       { return filepath.Join(dir, "index") }
+func snapshotDir(dir string) string    { return filepath.Join(dir, "snapshots") }
 func CheckpointPath(dir string) string { return filepath.Join(dir, "checkpoints.jsonl") }
 func KeyPath(dir, name string) string  { return filepath.Join(dir, "keys", name+".key") }
 func LogsDir(dir string) string        { return filepath.Join(dir, "logs") }

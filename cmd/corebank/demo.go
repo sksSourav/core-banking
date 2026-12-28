@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync/atomic"
 	"time"
 
@@ -62,7 +63,7 @@ func cmdDemo(args []string) error {
 		return err
 	}
 	order := func(p *person, op Op, to *person, amount int64) SignedOrder {
-		return SignedOrder{Order: Order{Op: op, Safety: Standard, Instance: g.Instance, Txn: node.NewID(), Account: p.no,
+		return SignedOrder{Order: Order{Op: op, Safety: Standard, Instance: g.Instance, Txn: NewID(clock.Load()), Account: p.no,
 			Payee: to.no, Amount: amount, Code: CodePayment, ValidUntil: clock.Load() + 60_000}}
 	}
 	finish := func(p *person, op Op, txn ID) SignedOrder {
@@ -97,7 +98,7 @@ func cmdDemo(args []string) error {
 
 	step(2, "New money: 100 for everyone equally, signed by two issuers.")
 	for _, p := range people {
-		o := SignedOrder{Order: Order{Op: OpIssue, Role: RoleIssuers, Safety: Standard, Instance: g.Instance, Txn: node.NewID(),
+		o := SignedOrder{Order: Order{Op: OpIssue, Role: RoleIssuers, Safety: Standard, Instance: g.Instance, Txn: NewID(clock.Load()),
 			Payee: p.no, Amount: 100 * Micros, Code: CodeIssue, ValidUntil: clock.Load() + 60_000}}
 		o.Sign(0, i1)
 		o.Sign(1, i2)
@@ -201,21 +202,27 @@ func cmdDemo(args []string) error {
 	}
 
 	step(9, "Someone changes one byte of an old entry on the disk, in a copy of the ledger.")
-	b, err := os.ReadFile(node.LogPath(dir))
+	bad, err := os.MkdirTemp("", "corebank-changed-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(bad)
+	if err := os.CopyFS(bad, os.DirFS(node.LogPath(dir))); err != nil {
+		return err
+	}
+	files, err := filepath.Glob(filepath.Join(bad, "*.ledger"))
+	if err != nil || len(files) == 0 {
+		return fmt.Errorf("no ledger file to change: %v", err)
+	}
+	b, err := os.ReadFile(files[0])
 	if err != nil {
 		return err
 	}
 	b[len(b)/2] ^= 1
-	bad, err := os.CreateTemp("", "corebank-changed-")
-	if err != nil {
+	if err := os.WriteFile(files[0], b, 0o600); err != nil {
 		return err
 	}
-	defer os.Remove(bad.Name())
-	if _, err := bad.Write(b); err != nil {
-		return err
-	}
-	bad.Close()
-	in.Log = bad.Name()
+	in.Log = bad
 	if rep, err = audit.Run(in); err != nil {
 		return err
 	}

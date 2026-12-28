@@ -30,7 +30,8 @@ var (
 	ErrReused     = refuse("number_reused", "this transaction number was already used for a different order")
 	ErrBadOrder   = refuse("bad_order", "the order is not complete or has fields that do not belong to it")
 	ErrInstance   = refuse("wrong_system", "the order was signed for a different currency system")
-	ErrExpired    = refuse("order_expired", "the order is past its time limit, or its time limit is more than 24 hours away")
+	ErrExpired    = refuse("order_expired", "the order is past its time limit, or its time limit is more than 10 minutes away")
+	ErrNumber     = refuse("bad_number", "the transaction number must be new: made in the last 10 minutes, with the time inside")
 	ErrNoAccount  = refuse("no_account", "the account does not exist")
 	ErrNoPayee    = refuse("no_payee", "the receiving account does not exist")
 	ErrSelf       = refuse("same_account", "payer and payee are the same account")
@@ -49,7 +50,7 @@ var (
 )
 
 const (
-	MaxValidMs = DayMs // how far ahead an order's time limit may be
+	MaxValidMs = NumberPastMs // how far ahead an order's time limit may be
 	MaxHoldMs  = DayMs
 )
 
@@ -63,54 +64,44 @@ type Account struct {
 	Fees     int64 // maximum fee shares not yet settled by the daily posting
 	Position uint64
 	Last     Hash
-	LastSeq  uint64 // 1 + index of the last entry in the whole shard, 0 for none
+	Loc      int64 // where the last entry is in the ledger files, 0 for none
 }
 
 func (a *Account) Available() int64 { return a.Balance - a.Held - a.Fees }
 
-// State of a transaction number.
-type State uint8
-
-const (
-	Done     State = 1
-	Held     State = 2
-	Released State = 3
-	Expired  State = 4
-)
-
-func (s State) String() string {
-	return [...]string{"unknown", "completed", "held", "released", "expired"}[s]
-}
-
-// Tx is what the core remembers about every transaction number.
+// Tx is what the core remembers about a recent transaction number.
 type Tx struct {
-	Digest       [16]byte
-	Entry        uint64 // 1 + shard index of the first entry
-	UTCms        int64
-	Amount       int64
-	Corrected    int64
-	Payer, Payee uint32
-	State        State
-	Correctable  bool
-	Two          bool // has a debit and a credit entry
+	Digest Short
+	State  State
+	Loc    int64 // where its first entry, or the end of its hold, is in the ledger files
 }
 
-type hold struct {
-	amount, share, until int64
-	narration            Hash
-	payer, payee         uint32
-	code                 uint32
-	safety               uint8
+// History finds what the core no longer keeps in memory.
+type History interface {
+	// Find gives the place of an old transaction number.
+	Find(ID) (loc int64, ok bool)
+	// Entry reads the ledger entry at a place.
+	Entry(loc int64) (Entry, bool)
+}
+
+// Hold is money reserved for a payment that is not complete.
+type Hold struct {
+	Amount, Share, Until, UTCms int64
+	Narration                   Hash
+	Payer, Payee                uint32
+	Code                        uint32
+	Safety                      uint8
+	Digest                      Short
 }
 
 type dayKey struct {
-	account uint32
-	day     int64
+	Account uint32
+	Day     int64
 }
 
 type dayFees struct {
-	reserved           int64
-	first, last, count uint64
+	Reserved           int64
+	First, Last, Count uint64
 }
 
 type deadline struct {
@@ -131,15 +122,21 @@ type Core struct {
 	accounts []Account
 	index    map[AccountNo]uint32
 	txns     map[ID]Tx
-	holds    map[ID]hold
+	holds    map[ID]Hold
 	due      deadlines
 	days     map[dayKey]dayFees
-	previous []uint64 // for each entry, LastSeq of the same account before it
+	back     map[ID]int64 // how much of a payment was already sent back
 	year     int
 	issued   int64 // in that year
+	entries  uint64
+	old      History
 
-	out [2][EntrySize]byte
-	n   int
+	// The result of the last order.
+	out   [2][EntrySize]byte
+	slots [2]uint32
+	n     int
+	txn   ID
+	ended Ended
 }
 
 // Account slots 0 and 1 are the system accounts.
@@ -149,12 +146,12 @@ const (
 )
 
 // New starts an empty ledger with the two system accounts.
-func New(g Genesis) (*Core, error) {
+func New(g Genesis, old History) (*Core, error) {
 	if err := g.Check(); err != nil {
 		return nil, err
 	}
 	c := &Core{G: g, index: map[AccountNo]uint32{}, txns: map[ID]Tx{},
-		holds: map[ID]hold{}, days: map[dayKey]dayFees{}}
+		holds: map[ID]Hold{}, days: map[dayKey]dayFees{}, back: map[ID]int64{}, old: old}
 	c.accounts = append(c.accounts, Account{No: g.IssuanceAccount}, Account{No: g.FeeAccount, Key: g.OperatorKey})
 	c.index[g.IssuanceAccount], c.index[g.FeeAccount] = issuance, feeSlot
 	return c, nil
@@ -164,14 +161,14 @@ func New(g Genesis) (*Core, error) {
 // signatures must have been checked already. The entries stay valid until the
 // next call. On an error nothing has changed.
 func (c *Core) Apply(o *Order, digest Hash, now int64) ([][EntrySize]byte, error) {
-	c.n = 0
-	if err := c.apply(o, [16]byte(digest[:16]), now); err != nil {
+	c.n, c.txn, c.ended = 0, o.Txn, Ended{}
+	if err := c.apply(o, digest.Short(), now); err != nil {
 		return nil, err
 	}
 	return c.out[:c.n], nil
 }
 
-func (c *Core) apply(o *Order, digest [16]byte, now int64) error {
+func (c *Core) apply(o *Order, digest Short, now int64) error {
 	if o.Txn.IsZero() {
 		return ErrBadOrder
 	}
@@ -187,6 +184,9 @@ func (c *Core) apply(o *Order, digest [16]byte, now int64) error {
 		}
 		return ErrReused
 	}
+	if o.Op != OpFee && !o.Txn.Fresh(now) {
+		return ErrNumber
+	}
 	if o.Op != OpFee && (o.ValidUntil < now || o.ValidUntil > now+MaxValidMs) {
 		return ErrExpired
 	}
@@ -198,7 +198,7 @@ func (c *Core) apply(o *Order, digest [16]byte, now int64) error {
 	case OpIssue:
 		return c.issue(o, digest, now)
 	case OpFee:
-		return c.fee(o, digest, now)
+		return c.fee(o, now)
 	}
 	return ErrBadOrder
 }
@@ -211,7 +211,7 @@ func only(o *Order, want Order) bool {
 	return *o == want
 }
 
-func (c *Core) open(o *Order, digest [16]byte, now int64) error {
+func (c *Core) open(o *Order, digest Short, now int64) error {
 	if !only(o, Order{Zone: o.Zone, PublicKey: o.PublicKey}) || o.Role != RoleHolder || o.PublicKey == (Hash{}) {
 		return ErrBadOrder
 	}
@@ -228,12 +228,12 @@ func (c *Core) open(o *Order, digest [16]byte, now int64) error {
 	i := uint32(len(c.accounts))
 	c.accounts = append(c.accounts, Account{No: no, Key: o.PublicKey, Zone: o.Zone})
 	c.index[no] = i
-	c.txns[o.Txn] = Tx{Digest: digest, UTCms: now, Payer: i, State: Done, Entry: c.nextSeq()}
+	c.txns[o.Txn] = Tx{Digest: digest, State: Done}
 	c.write(i, Entry{Txn: o.Txn, UTCms: now, Code: CodeOpened, Safety: Standard})
 	return nil
 }
 
-func (c *Core) pay(o *Order, digest [16]byte, now int64) error {
+func (c *Core) pay(o *Order, digest Short, now int64) error {
 	if !only(o, Order{Safety: o.Safety, Account: o.Account, Payee: o.Payee, Related: o.Related,
 		Amount: o.Amount, Code: o.Code, HoldUntil: o.HoldUntil, Narration: o.Narration}) {
 		return ErrBadOrder
@@ -285,47 +285,57 @@ func (c *Core) pay(o *Order, digest [16]byte, now int64) error {
 	if av := p.Available(); o.Amount > av || o.Amount+mine > av {
 		return ErrMoney
 	}
-	t := Tx{Digest: digest, UTCms: now, Amount: o.Amount, Payer: from, Payee: to, State: Done,
-		Correctable: share > 0, Two: true}
 	if o.Op == OpHold {
 		if o.HoldUntil <= now || o.HoldUntil > now+MaxHoldMs {
 			return ErrHoldTime
 		}
-		t.State = Held
 		p.Held += o.Amount + mine
-		c.txns[o.Txn] = t
-		c.holds[o.Txn] = hold{amount: o.Amount, share: share, until: o.HoldUntil, narration: o.Narration,
-			payer: from, payee: to, code: o.Code, safety: o.Safety}
+		c.txns[o.Txn] = Tx{Digest: digest, State: Held}
+		c.holds[o.Txn] = Hold{Amount: o.Amount, Share: share, Until: o.HoldUntil, UTCms: now, Narration: o.Narration,
+			Payer: from, Payee: to, Code: o.Code, Safety: o.Safety, Digest: digest}
 		heap.Push(&c.due, deadline{o.HoldUntil, o.Txn})
 		return nil
 	}
-	t.Entry = c.nextSeq()
-	c.txns[o.Txn] = t
+	c.txns[o.Txn] = Tx{Digest: digest, State: Done}
 	c.move(from, to, share, Entry{Txn: o.Txn, UTCms: now, Amount: o.Amount, Code: o.Code,
 		Safety: o.Safety, Narration: o.Narration})
 	return nil
 }
 
 // correct sends money back. Only the receiver or a court can order it.
-func (c *Core) correct(o *Order, digest [16]byte, now int64, from, to uint32) error {
+func (c *Core) correct(o *Order, digest Short, now int64, from, to uint32) error {
 	if o.Op != OpPay || (o.Role != RoleHolder && o.Role != RoleCourt) {
 		return ErrBadOrder
 	}
-	old, ok := c.txns[o.Related]
-	if !ok || !old.Correctable || old.State != Done || old.Payer != to || old.Payee != from ||
-		o.Amount > old.Amount-old.Corrected {
+	old, ok := c.original(o.Related)
+	back := c.back[o.Related]
+	if !ok || old.Direction != Debit || PaymentCodes[old.Code] == "" || old.Account != o.Payee ||
+		old.Corresponding != o.Account || o.Amount > old.Amount-back {
 		return ErrCorrection
 	}
 	if o.Amount > c.accounts[from].Available() {
 		return ErrMoney
 	}
-	old.Corrected += o.Amount
-	c.txns[o.Related] = old
-	c.txns[o.Txn] = Tx{Digest: digest, UTCms: now, Amount: o.Amount, Payer: from, Payee: to,
-		State: Done, Two: true, Entry: c.nextSeq()}
+	c.back[o.Related] = back + o.Amount
+	c.txns[o.Txn] = Tx{Digest: digest, State: Done}
 	c.move(from, to, 0, Entry{Txn: o.Txn, Related: o.Related, UTCms: now, Amount: o.Amount,
 		Code: o.Code, Safety: o.Safety, Narration: o.Narration})
 	return nil
+}
+
+// original finds the debit entry of a completed payment.
+func (c *Core) original(id ID) (Entry, bool) {
+	t, ok := c.txns[id]
+	if !ok {
+		t.Loc, ok = c.old.Find(id)
+	} else if t.State != Done {
+		ok = false
+	}
+	if !ok {
+		return Entry{}, false
+	}
+	e, ok := c.old.Entry(t.Loc)
+	return e, ok && e.Txn == id
 }
 
 func (c *Core) finishHold(o *Order, now int64) error {
@@ -337,44 +347,34 @@ func (c *Core) finishHold(o *Order, now int64) error {
 	if !ok {
 		return ErrNoAccount
 	}
-	t, ok := c.txns[o.Txn]
-	if !ok {
-		return ErrNoHold
-	}
-	side, end := t.Payer, Done
-	if o.Op == OpRelease {
-		side, end = t.Payee, Released
-	}
 	h, open := c.holds[o.Txn]
-	if who != side {
+	if !open {
 		return ErrNoHold
 	}
-	if !open {
-		if t.State == end {
-			return ErrRepeat
-		}
+	side, end := h.Payer, Done
+	if o.Op == OpRelease {
+		side, end = h.Payee, Released
+	}
+	if who != side || h.Until <= now {
 		return ErrNoHold
 	}
 	if o.ValidUntil < now || o.ValidUntil > now+MaxValidMs {
 		return ErrExpired
 	}
-	if h.until <= now {
-		return ErrNoHold
-	}
-	c.drop(o.Txn, h)
-	t.State, t.UTCms = end, now
+	c.end(o.Txn, h, end, o.Account, now)
 	if end == Done {
-		t.Entry = c.nextSeq()
-		c.move(h.payer, h.payee, h.share, Entry{Txn: o.Txn, UTCms: now, Amount: h.amount, Code: h.code,
-			Safety: h.safety, Narration: h.narration})
+		c.move(h.Payer, h.Payee, h.Share, Entry{Txn: o.Txn, UTCms: now, Amount: h.Amount, Code: h.Code,
+			Safety: h.Safety, Narration: h.Narration})
 	}
-	c.txns[o.Txn] = t
 	return nil
 }
 
-func (c *Core) drop(id ID, h hold) {
-	c.accounts[h.payer].Held -= h.amount + c.shareOf(h.payer, h.share)
+// end closes a hold and frees the reserved money.
+func (c *Core) end(id ID, h Hold, s State, by AccountNo, now int64) {
+	c.accounts[h.Payer].Held -= h.Amount + c.shareOf(h.Payer, h.Share)
 	delete(c.holds, id)
+	c.txns[id] = Tx{Digest: h.Digest, State: s}
+	c.ended = Ended{Txn: id, UTCms: now, State: s, Digest: h.Digest, By: by}
 }
 
 // NextExpired gives a hold whose time limit has passed.
@@ -391,17 +391,15 @@ func (c *Core) NextExpired(now int64) (ID, bool) {
 // Expire releases one hold after its time limit.
 func (c *Core) Expire(id ID, now int64) error {
 	h, ok := c.holds[id]
-	if !ok || h.until > now {
+	if !ok || h.Until > now {
 		return ErrNoHold
 	}
-	c.drop(id, h)
-	t := c.txns[id]
-	t.State, t.UTCms = Expired, now
-	c.txns[id] = t
+	c.n, c.txn = 0, id
+	c.end(id, h, Expired, 0, now)
 	return nil
 }
 
-func (c *Core) issue(o *Order, digest [16]byte, now int64) error {
+func (c *Core) issue(o *Order, digest Short, now int64) error {
 	if !only(o, Order{Safety: Standard, Payee: o.Payee, Amount: o.Amount, Code: CodeIssue, Narration: o.Narration}) ||
 		o.Role != RoleIssuers {
 		return ErrBadOrder
@@ -421,14 +419,13 @@ func (c *Core) issue(o *Order, digest [16]byte, now int64) error {
 		return ErrLimit
 	}
 	c.year, c.issued = year, used+o.Amount
-	c.txns[o.Txn] = Tx{Digest: digest, UTCms: now, Amount: o.Amount, Payer: issuance, Payee: to,
-		State: Done, Two: true, Entry: c.nextSeq()}
+	c.txns[o.Txn] = Tx{Digest: digest, State: Done}
 	c.move(issuance, to, 0, Entry{Txn: o.Txn, UTCms: now, Amount: o.Amount, Code: CodeIssue,
 		Safety: Standard, Narration: o.Narration})
 	return nil
 }
 
-func (c *Core) fee(o *Order, digest [16]byte, now int64) error {
+func (c *Core) fee(o *Order, now int64) error {
 	if !only(o, Order{Safety: Standard, Account: o.Account, Payee: c.G.FeeAccount, Amount: o.Amount,
 		Code: CodeDailyFee, Day: o.Day, First: o.First, Last: o.Last, Count: o.Count}) ||
 		o.ValidUntil != 0 || o.Role != RoleFeeServers || o.Txn != FeeTxn(c.G.Instance, o.Account, o.Day) {
@@ -446,13 +443,11 @@ func (c *Core) fee(o *Order, digest [16]byte, now int64) error {
 	if !ok {
 		return ErrFeeNothing
 	}
-	if o.Amount <= 0 || o.Amount > d.reserved || o.Count != d.count || o.First != d.first || o.Last != d.last {
+	if o.Amount <= 0 || o.Amount > d.Reserved || o.Count != d.Count || o.First != d.First || o.Last != d.Last {
 		return ErrFeeWrong
 	}
 	delete(c.days, k)
-	c.accounts[i].Fees -= d.reserved
-	c.txns[o.Txn] = Tx{Digest: digest, UTCms: now, Amount: o.Amount, Payer: i, Payee: feeSlot,
-		State: Done, Two: true, Entry: c.nextSeq()}
+	c.accounts[i].Fees -= d.Reserved
 	c.move(i, feeSlot, 0, Entry{Txn: o.Txn, UTCms: now, Amount: o.Amount, Code: CodeDailyFee, Safety: Standard})
 	return nil
 }
@@ -486,16 +481,14 @@ func (c *Core) reserve(i uint32, share int64, e *Entry) {
 	a.Fees += share
 	k := dayKey{i, DayOf(e.UTCms)}
 	d := c.days[k]
-	if d.count == 0 {
-		d.first = a.Position + 1
+	if d.Count == 0 {
+		d.First = a.Position + 1
 	}
-	d.last = a.Position + 1
-	d.count++
-	d.reserved += share
+	d.Last = a.Position + 1
+	d.Count++
+	d.Reserved += share
 	c.days[k] = d
 }
-
-func (c *Core) nextSeq() uint64 { return uint64(len(c.previous)) + 1 }
 
 func (c *Core) write(i uint32, e Entry) {
 	a := &c.accounts[i]
@@ -509,9 +502,9 @@ func (c *Core) write(i uint32, e Entry) {
 	e.Account, e.Position, e.BalanceAfter = a.No, a.Position, a.Balance
 	e.Previous, e.FeeTable = a.Last, c.G.Fees.Version
 	a.Last = e.Encode(&c.out[c.n])
+	c.slots[c.n] = i
 	c.n++
-	c.previous = append(c.previous, a.LastSeq)
-	a.LastSeq = uint64(len(c.previous))
+	c.entries++
 }
 
 // --- Reading ---
@@ -528,56 +521,76 @@ func (c *Core) Account(no AccountNo) (Account, bool) {
 // Tx gives what is known about a transaction number.
 func (c *Core) Tx(id ID) (Tx, bool) { t, ok := c.txns[id]; return t, ok }
 
-// Number gives the account number of an account slot in a Tx.
-func (c *Core) Number(slot uint32) AccountNo { return c.accounts[slot].No }
+// Hold gives an open hold.
+func (c *Core) Hold(id ID) (Hold, bool) { h, ok := c.holds[id]; return h, ok }
+
+// Ended gives the hold that the last call closed, if it closed one.
+func (c *Core) Ended() (Ended, bool) { return c.ended, c.ended.State != 0 }
+
+// Previous gives the place of the account's entry before entry i of the last order.
+func (c *Core) Previous(i int) int64 { return c.accounts[c.slots[i]].Loc }
+
+// Placed tells the core where entry i of the last order was written.
+func (c *Core) Placed(i int, loc int64) {
+	c.accounts[c.slots[i]].Loc = loc
+	if i == 0 {
+		c.PlacedEnd(loc)
+	}
+}
+
+// PlacedEnd tells the core where the end of a hold was written.
+func (c *Core) PlacedEnd(loc int64) {
+	if t, ok := c.txns[c.txn]; ok {
+		t.Loc = loc
+		c.txns[c.txn] = t
+	}
+}
+
+// LastLoc is the place of the first entry of the last order.
+func (c *Core) LastLoc() int64 {
+	if c.n == 0 {
+		return 0
+	}
+	return c.accounts[c.slots[0]].Loc
+}
+
+// Newest is the account that was opened last.
+func (c *Core) Newest() AccountNo { return c.accounts[len(c.accounts)-1].No }
+
+// Remember puts back a recent number after a restart.
+func (c *Core) Remember(id ID, t Tx) { c.txns[id] = t }
+
+// Forget drops a finished number that is old enough and safe on disk.
+func (c *Core) Forget(id ID) {
+	if t, ok := c.txns[id]; ok && t.State != Held {
+		delete(c.txns, id)
+	}
+}
+
+// Remembered is how many transaction numbers are in memory.
+func (c *Core) Remembered() int { return len(c.txns) }
 
 // Accounts is the number of accounts, with the two system accounts.
 func (c *Core) Accounts() int { return len(c.accounts) }
 
 // Entries is the number of entries in the shard.
-func (c *Core) Entries() uint64 { return uint64(len(c.previous)) }
+func (c *Core) Entries() uint64 { return c.entries }
 
 // Money is all money in existence.
 func (c *Core) Money() int64 { return -c.accounts[issuance].Balance }
 
-// History lists the shard indexes of an account's entries, newest first,
-// starting below position `before` (0 means from the newest).
-func (c *Core) History(no AccountNo, before uint64, limit int) []uint64 {
-	i, ok := c.index[no]
-	if !ok {
-		return nil
-	}
-	a := &c.accounts[i]
-	pos, seq := a.Position, a.LastSeq
-	var out []uint64
-	for seq != 0 && len(out) < limit {
-		if before == 0 || pos < before {
-			out = append(out, seq-1)
-		}
-		pos, seq = pos-1, c.previous[seq-1]
-	}
-	return out
-}
-
 // Leaves copies what a checkpoint needs.
-func (c *Core) Leaves() []Leaf {
-	ls := make([]Leaf, len(c.accounts))
-	for i := range c.accounts {
-		a := &c.accounts[i]
-		ls[i] = Leaf{a.No, a.Position, a.Last}
-	}
-	return ls
-}
+func (c *Core) Leaves() []Leaf { return leaves(c.accounts) }
 
 // Check adds everything up again. Tests use it after every step.
 func (c *Core) Check() error {
 	var sum int64
 	held, fees := map[uint32]int64{}, map[uint32]int64{}
 	for _, h := range c.holds {
-		held[h.payer] += h.amount + c.shareOf(h.payer, h.share)
+		held[h.Payer] += h.Amount + c.shareOf(h.Payer, h.Share)
 	}
 	for k, d := range c.days {
-		fees[k.account] += d.reserved
+		fees[k.Account] += d.Reserved
 	}
 	for i := range c.accounts {
 		a := &c.accounts[i]

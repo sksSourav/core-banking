@@ -38,7 +38,7 @@ func TestKill(t *testing.T) {
 	ln.Close()
 	data := filepath.Join(dir, "data")
 	run := func() (*exec.Cmd, *client.Client) {
-		cmd := exec.Command(exe, "serve", "-demo", "-data", data, "-addr", addr, "-checkpoint", "50ms")
+		cmd := exec.Command(exe, "serve", "-demo", "-data", data, "-addr", addr, "-checkpoint", "50ms", "-snapshot", "20ms", "-file-size", "200000")
 		cmd.Stderr = os.Stderr
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
@@ -66,10 +66,10 @@ func TestKill(t *testing.T) {
 	}
 	for i := range people {
 		_, k, _ := ed25519.GenerateKey(rand.Reader)
-		o := SignedOrder{Order: Order{Op: OpOpen, Instance: c.G.Instance, Txn: node.NewID(), PublicKey: node.Public(k), ValidUntil: c.Now() + 60_000}}
+		o := SignedOrder{Order: Order{Op: OpOpen, Instance: c.G.Instance, Txn: NewID(c.Now()), PublicKey: node.Public(k), ValidUntil: c.Now() + 60_000}}
 		o.Sign(0, k)
 		people[i] = who{k, send(o).Account}
-		m := SignedOrder{Order: Order{Op: OpIssue, Role: RoleIssuers, Safety: Standard, Instance: c.G.Instance, Txn: node.NewID(),
+		m := SignedOrder{Order: Order{Op: OpIssue, Role: RoleIssuers, Safety: Standard, Instance: c.G.Instance, Txn: NewID(c.Now()),
 			Payee: people[i].no, Amount: 1000 * Micros, Code: CodeIssue, ValidUntil: c.Now() + 60_000}}
 		m.Sign(0, k1)
 		m.Sign(1, k2)
@@ -86,7 +86,7 @@ func TestKill(t *testing.T) {
 				defer wg.Done()
 				for i := g; ; i++ {
 					a, b := people[i%8], people[(i+1+g%7)%8]
-					o := SignedOrder{Order: Order{Op: OpPay, Safety: Standard, Instance: c.G.Instance, Txn: node.NewID(), Account: a.no,
+					o := SignedOrder{Order: Order{Op: OpPay, Safety: Standard, Instance: c.G.Instance, Txn: NewID(c.Now()), Account: a.no,
 						Payee: b.no, Amount: Micros / 1000, Code: CodePayment, ValidUntil: c.Now() + 600_000}}
 					o.Sign(0, a.key)
 					r, err := c.Send(&o)

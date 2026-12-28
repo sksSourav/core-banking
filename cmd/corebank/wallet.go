@@ -73,7 +73,7 @@ func cmdWallet(args []string) error {
 		return errors.New("this wallet belongs to a different system")
 	}
 
-	o := SignedOrder{Order: Order{Instance: w.Instance, Txn: node.NewID(), Account: w.Account, ValidUntil: c.Now() + 60_000}}
+	o := SignedOrder{Order: Order{Instance: w.Instance, Txn: NewID(c.Now()), Account: w.Account, ValidUntil: c.Now() + 60_000}}
 	if *txn != "" {
 		if err := o.Txn.UnmarshalText([]byte(*txn)); err != nil {
 			return err
@@ -116,7 +116,7 @@ func cmdWallet(args []string) error {
 		err = movement()
 	case "correct":
 		o.Op, err = OpPay, movement()
-		o.Code, o.Related, o.Txn = CodeCorrection, o.Txn, node.NewID()
+		o.Code, o.Related, o.Txn = CodeCorrection, o.Txn, NewID(c.Now())
 	case "commit":
 		o.Op = OpCommit
 	case "release":
@@ -170,7 +170,7 @@ func openWallet(file, url string, zone uint32) error {
 
 // OpenOrder asks for a new account.
 func OpenOrder(instance ID, k ed25519.PrivateKey, zone uint32, now int64) SignedOrder {
-	o := SignedOrder{Order: Order{Op: OpOpen, Instance: instance, Txn: node.NewID(), Zone: zone,
+	o := SignedOrder{Order: Order{Op: OpOpen, Instance: instance, Txn: NewID(now), Zone: zone,
 		ValidUntil: now + 60_000, PublicKey: node.Public(k)}}
 	o.Sign(0, k)
 	return o

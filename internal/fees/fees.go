@@ -23,8 +23,9 @@ func Calculate(path string, day int64) (*Genesis, []SignedOrder, error) {
 	}
 	sums := map[AccountNo]*sum{}
 	var opening Order
-	_, err := store.Read(path, func(b *store.Batch) error {
-		for _, r := range b.Records {
+	_, err := store.Read(path, store.Cursor{}, func(b *store.Batch) error {
+		for i := range b.Records {
+			r := &b.Records[i]
 			switch r.Type {
 			case store.RecGenesis:
 				g = new(Genesis)
@@ -41,7 +42,11 @@ func Calculate(path string, day int64) (*Genesis, []SignedOrder, error) {
 				}
 				opening = s.Order
 			case store.RecEntry:
-				e, _, err := DecodeEntry(r.Data)
+				_, raw, err := r.Entry()
+				if err != nil {
+					return err
+				}
+				e, _, err := DecodeEntry(raw)
 				if err != nil {
 					return err
 				}

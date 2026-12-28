@@ -72,7 +72,7 @@ func (w *world) open() {
 }
 
 func (w *world) base(op Op) Order {
-	return Order{Op: op, Instance: w.g.Instance, Txn: node.NewID(), ValidUntil: w.clock.Load() + 60_000}
+	return Order{Op: op, Instance: w.g.Instance, Txn: NewID(w.clock.Load()), ValidUntil: w.clock.Load() + 60_000}
 }
 
 func (w *world) must(o SignedOrder) *Receipt {
@@ -396,31 +396,41 @@ func TestBadRequests(t *testing.T) {
 	}
 }
 
+type finder struct {
+	*store.Log
+	ids map[ID]int64
+}
+
+func (f *finder) Find(ID) (int64, bool)         { return 0, false }
+func (f *finder) Entry(loc int64) (Entry, bool) { return f.OwnEntry(loc) }
+
 // forge writes a log the way a dishonest operator could: every hash is right,
 // because the operator can calculate hashes too.
 func (w *world) forge(change func(seq uint64, s *SignedOrder) (keep bool), extra func(*ledger.Core, *store.Log, int64)) string {
 	w.t.Helper()
 	dir := w.t.TempDir()
 	var c *ledger.Core
-	l, _, err := store.Open(node.LogPath(dir), node.Shard, func(*store.Batch) error { return nil })
+	h := &finder{ids: map[ID]int64{}}
+	l, _, err := store.Open(node.LogPath(dir), node.Shard, store.Cursor{}, func(*store.Batch) error { return nil })
 	if err != nil {
 		w.t.Fatal(err)
 	}
 	defer l.Close()
+	h.Log = l
+	var g Genesis
 	var now int64
-	_, err = store.Read(node.LogPath(w.dir), func(b *store.Batch) error {
+	_, err = store.Read(node.LogPath(w.dir), store.Cursor{}, func(b *store.Batch) error {
 		now = b.UTCms
-		for _, r := range b.Records {
+		for i, r := range b.Records {
 			switch r.Type {
 			case store.RecGenesis:
-				var g Genesis
 				if err := json.Unmarshal(r.Data, &g); err != nil {
 					return err
 				}
-				c, _ = ledger.New(g)
+				c, _ = ledger.New(g, h)
 				l.Add(r.Type, r.Data)
-			case store.RecOrder:
-				s, err := DecodeSignedOrder(r.Data)
+			case store.RecOrder, store.RecPay:
+				s, err := b.Order(i, g.Instance)
 				if err != nil {
 					return err
 				}
@@ -431,10 +441,7 @@ func (w *world) forge(change func(seq uint64, s *SignedOrder) (keep bool), extra
 				if err != nil {
 					return err
 				}
-				l.AddOrder(&s)
-				for _, e := range es {
-					l.Add(store.RecEntry, e[:])
-				}
+				node.Record(c, l, &s, es)
 			}
 		}
 		return l.Commit(now)
@@ -497,10 +504,7 @@ func TestDishonestOperator(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			l.AddOrder(&o)
-			for _, e := range es {
-				l.Add(store.RecEntry, e[:])
-			}
+			node.Record(c, l, &o, es)
 		}
 	}
 	secret := w.issue(a, 5*Micros)
@@ -516,7 +520,7 @@ func TestDishonestOperator(t *testing.T) {
 			BalanceAfter: x.Balance + 5, Code: 1000, FeeTable: 1, Direction: Credit, Safety: 1, Previous: x.Last}
 		var buf [EntrySize]byte
 		e.Encode(&buf)
-		l.Add(store.RecEntry, buf[:])
+		l.AddEntry(&buf, x.Loc)
 	}), 4, nil)
 
 	// Both fee servers agree on a fee that is too high but within the reserve.
@@ -542,10 +546,10 @@ func TestServerRefusesChangedHistory(t *testing.T) {
 		w.must(w.pay(a, b, Micros))
 	}
 	w.n.Close()
-	good, _ := os.ReadFile(node.LogPath(w.dir))
+	good, _ := os.ReadFile(firstFile(w.dir))
 	try := func(name string, b []byte) {
 		t.Helper()
-		os.WriteFile(node.LogPath(w.dir), b, 0o600)
+		os.WriteFile(firstFile(w.dir), b, 0o600)
 		if n, err := node.Open(w.dir, w.opt); err == nil {
 			n.Close()
 			t.Error(name, "was accepted")
@@ -558,10 +562,15 @@ func TestServerRefusesChangedHistory(t *testing.T) {
 	last := bytes.Clone(good)
 	last[len(good)-100] ^= 1
 	try("changed last batch", last)
-	forged, _ := os.ReadFile(node.LogPath(w.forge(func(seq uint64, s *SignedOrder) bool { return s.Op != OpPay }, nil)))
+	forged, _ := os.ReadFile(firstFile(w.forge(func(seq uint64, s *SignedOrder) bool { return s.Op != OpPay }, nil)))
 	try("history without payments", forged)
-	os.WriteFile(node.LogPath(w.dir), good, 0o600)
+	os.WriteFile(firstFile(w.dir), good, 0o600)
 	w.open()
+}
+
+func firstFile(dir string) string {
+	all, _ := filepath.Glob(filepath.Join(node.LogPath(dir), "*.ledger"))
+	return all[0]
 }
 
 func TestLock(t *testing.T) {
