@@ -439,6 +439,7 @@ func (n *Node) confirm(seq uint64) {
 	if i > 0 {
 		n.tail = slices.Delete(n.tail, 0, i)
 		n.upkeep()
+		n.publish()
 	}
 }
 
