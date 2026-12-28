@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"sync/atomic"
 
 	. "corebank/internal/format"
@@ -60,6 +61,7 @@ type file struct {
 type Index struct {
 	dir   string
 	files atomic.Pointer[[]*file] // oldest first; replaced, never changed
+	use   sync.RWMutex            // held while searching, so that no file closes under a search
 }
 
 // Open opens the files that fit together. Files that do not are removed: the
@@ -192,6 +194,8 @@ func (x *Index) Files() int { return len(*x.files.Load()) }
 
 // Find looks for a number.
 func (x *Index) Find(id ID) (Row, bool, error) {
+	x.use.RLock()
+	defer x.use.RUnlock()
 	fs := *x.files.Load()
 	for i := len(fs) - 1; i >= 0; i-- {
 		f := fs[i]
@@ -349,9 +353,12 @@ func (x *Index) join() error {
 		}
 		done := append(slices.Clone(fs[:len(fs)-joinAt]), f)
 		x.files.Store(&done)
+		x.use.Lock() // searches that began with the old list are done now
 		for _, p := range part {
-			os.Remove(p.path) // a search may still use it; it closes when nobody does
+			p.f.Close()
+			os.Remove(p.path)
 		}
+		x.use.Unlock()
 	}
 }
 

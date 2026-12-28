@@ -1,6 +1,7 @@
 package index
 
 import (
+	"errors"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -19,6 +20,7 @@ func TestIndex(t *testing.T) {
 	r := rand.New(rand.NewPCG(3, 4))
 	all := map[ID]Row{}
 	var end store.Cursor
+	seen := map[*file]bool{}
 	for part := range 100 {
 		var rows []Row
 		for i := range 1 + r.IntN(200) {
@@ -32,6 +34,20 @@ func TestIndex(t *testing.T) {
 		if err := x.Add(rows, end); err != nil {
 			t.Fatal(err)
 		}
+		for _, f := range *x.files.Load() {
+			seen[f] = true
+		}
+	}
+	for _, f := range *x.files.Load() {
+		delete(seen, f)
+	}
+	for f := range seen { // Windows cannot delete a file that is still open
+		if _, err := f.f.Stat(); !errors.Is(err, os.ErrClosed) {
+			t.Fatal("a joined file was left open:", err)
+		}
+	}
+	if names, _ := filepath.Glob(filepath.Join(dir, "*")); len(names) != x.Files() || len(seen) == 0 {
+		t.Fatal("old index files are left on disk", len(names), x.Files())
 	}
 	check := func(x *Index) {
 		t.Helper()
