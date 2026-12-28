@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Core Banking 0.1</title>
+<style>
+:root{--bg:#f6f5f1;--card:#fff;--ink:#1c2430;--soft:#5d6675;--line:#dcd9d0;--main:#0b5d53;--on:#fff;--bad:#a3271d;--good:#0b5d53}
+@media(prefers-color-scheme:dark){:root{--bg:#14181d;--card:#1d232b;--ink:#eceff3;--soft:#a2acb9;--line:#343c47;--main:#5cc4b3;--on:#0c1a18;--bad:#ff9d90;--good:#5cc4b3}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:1040px;margin:0 auto;padding:28px 18px 60px}
+h1{font-size:1.6rem;margin:0}h2{font-size:1.1rem;margin:0 0 12px}
+p{margin:4px 0 0}.soft{color:var(--soft)}
+.warn{border-left:4px solid var(--main);padding-left:12px;margin:14px 0 20px}
+section{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:18px;margin-top:16px}
+.facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:14px}
+.facts b{display:block;font-size:1.25rem;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.accounts{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:12px;margin-bottom:14px}
+.acc{text-align:left;background:none;color:inherit;border:1px solid var(--line);border-radius:8px;padding:12px;width:100%}
+.acc[aria-pressed=true]{border-color:var(--main);box-shadow:inset 0 0 0 1px var(--main)}
+.acc b{font-size:1.2rem;font-variant-numeric:tabular-nums}
+.num{font-family:ui-monospace,monospace;font-size:.88rem}
+form{display:flex;flex-wrap:wrap;gap:10px;align-items:end}
+label{display:grid;gap:4px;font-size:.88rem;color:var(--soft)}
+input,select,button{font:inherit;padding:9px 12px;border-radius:7px;border:1px solid var(--line);background:var(--bg);color:var(--ink);min-width:0;max-width:100%}
+button{cursor:pointer;background:var(--card)}button.main{background:var(--main);color:var(--on);border-color:var(--main)}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid var(--main);outline-offset:2px}
+#say{min-height:1.6em;margin-top:12px;font-weight:600}.bad{color:var(--bad)}.good{color:var(--good)}
+.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:.92rem}
+th,td{padding:7px 10px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
+td.r,th.r{text-align:right;font-variant-numeric:tabular-nums}
+.hold{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:10px}
+</style>
+</head>
+<body><main>
+<h1>Core Banking 0.1</h1>
+<p class="soft">Test server. The money here has no value.</p>
+<p class="warn soft">Names and keys stay in this browser. The server sees only account numbers and signatures.</p>
+<section class="facts" aria-label="System">
+<div>Money in existence<b id="money">…</b></div><div>Ledger entries<b id="entries">…</b></div>
+<div>Last checkpoint<b id="cp">…</b></div><div>Fingerprint<b id="root" class="num">…</b></div>
+</section>
+<section><h2>Accounts in this browser</h2>
+<div class="accounts" id="accounts"></div>
+<form id="open"><label>Name (only for you)<input id="name" maxlength="30" required placeholder="Anna"></label>
+<label>Home zone<select id="zone"></select></label><button class="main">Open account</button>
+<button type="button" id="grant" hidden>Give 100 to every account here</button></form></section>
+<section><h2>Pay</h2>
+<form id="pay"><label>From<select id="from" required></select></label>
+<label>To<input id="to" list="tos" required placeholder="16-digit number" autocomplete="off"><datalist id="tos"></datalist></label>
+<label>Amount<input id="amount" inputmode="decimal" required placeholder="12.50" size="10"></label>
+<button class="main" value="pay">Pay</button><button value="hold">Reserve for 2 minutes</button></form>
+<p class="soft" id="fee"></p><div id="holds"></div></section>
+<div id="say" role="status"></div>
+<section><h2 id="sttitle">Statement</h2><div class="scroll"><table><thead><tr><th class="r">No.</th><th>UTC time</th><th>What</th><th>Other account</th><th class="r">Amount</th><th class="r">Balance</th><th>Hash</th></tr></thead><tbody id="st"></tbody></table></div></section>
+</main>
+<script>
+"use strict";
+const $=id=>document.getElementById(id),hex=b=>[...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,"0")).join("");
+const bytes=h=>Uint8Array.from(h.match(/../g)||[],x=>parseInt(x,16)),M=1000000n;
+let info,accs=[],holds=[],sel=0,store;
+const codes={1000:"Payment",1010:"Correction",1020:"Daily fee",1040:"New money",1050:"Out of circulation",5000:"Account opened"};
+const money=v=>{v=BigInt(v);const s=v<0n?"-":"";if(v<0n)v=-v;let f=(v%M).toString().padStart(6,"0").replace(/0+$/,"");return s+(v/M).toString().replace(/\B(?=(\d{3})+$)/g,",")+"."+f.padEnd(2,"0")};
+const parse=t=>{const m=/^(\d{1,12})(?:\.(\d{1,6}))?$/.exec(t.trim());if(!m)throw Error("An amount looks like 12.50");return Number(BigInt(m[1])*M+BigInt((m[2]||"").padEnd(6,"0")))};
+const say=(t,bad)=>{$("say").textContent=t;$("say").className=bad?"bad":"good"};
+const spaced=n=>n.replace(/(\d{4})(?=\d)/g,"$1 ");
+const nameOf=n=>(accs.find(a=>a.no===n)||{}).name;
+const newID=()=>hex(crypto.getRandomValues(new Uint8Array(16)));
+async function call(path,opt){const r=await fetch(path,opt),j=await r.json();if(!r.ok)throw Error("Refused: "+j.message);return j}
+function encode(o){const b=new Uint8Array(224),v=new DataView(b.buffer),t=new TextEncoder();
+ b.set(t.encode("CBO1"));b[4]=o.op;b[5]=o.role;b[6]=o.safety;b.set(bytes(o.instance),8);b.set(bytes(o.txn),24);
+ b.set(t.encode(o.account),40);b.set(t.encode(o.payee),56);b.set(bytes(o.related),72);
+ v.setBigInt64(88,BigInt(o.amount));v.setUint32(96,o.code);v.setUint32(100,o.zone);v.setBigInt64(104,BigInt(o.valid_until));
+ v.setBigInt64(112,BigInt(o.hold_until));b.set(bytes(o.public_key),184);return b}
+async function order(acc,x){const o={op:0,role:0,safety:0,instance:info.genesis.instance,txn:newID(),account:"",payee:"",related:"",
+ amount:0,code:0,zone:0,valid_until:info.utc_ms+Date.now()-info.at+60000,hold_until:0,day:0,first:0,last:0,count:0,narration:"",public_key:"",...x};
+ o.signatures=[hex(await crypto.subtle.sign("Ed25519",acc.key,encode(o))),""];
+ return call("/v1/orders",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(o)})}
+async function read(acc,path){const t=info.utc_ms+Date.now()-info.at,b=new Uint8Array(37),v=new DataView(b.buffer);
+ b.set(new TextEncoder().encode("CBRD1"));b.set(bytes(info.genesis.instance),5);v.setBigUint64(21,BigInt(acc.no));v.setBigInt64(29,BigInt(t));
+ return call("/v1/accounts/"+acc.no+path,{headers:{"X-Time":String(t),"X-Signature":hex(await crypto.subtle.sign("Ed25519",acc.key,b))}})}
+// Keys are kept in IndexedDB and cannot be read out again, not even by this page.
+const db=()=>new Promise((ok,no)=>{const r=indexedDB.open("corebank",1);r.onupgradeneeded=()=>r.result.createObjectStore("w");r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});
+const save=()=>new Promise((ok,no)=>{const t=store.transaction("w","readwrite");t.objectStore("w").put({accs:accs.map(({name,no,key,zone})=>({name,no,key,zone})),holds},info.genesis.instance);t.oncomplete=ok;t.onerror=()=>no(t.error)});
+const load=()=>new Promise((ok,no)=>{const r=store.transaction("w").objectStore("w").get(info.genesis.instance);r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});
+async function refresh(){info={...await call("/v1/info"),at:Date.now()};
+ $("money").textContent=money(info.money)+" "+info.genesis.currency;$("entries").textContent=info.entries.toLocaleString("en");
+ $("cp").textContent=info.checkpoint?"No. "+info.checkpoint.number:"none yet";$("root").textContent=info.checkpoint?info.checkpoint.root.slice(0,16)+"…":"";
+ for(const a of accs)a.b=await read(a,"");draw();if(accs[sel])await statement(accs[sel])}
+function el(tag,text,cls){const e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e}
+function draw(){$("accounts").replaceChildren(...accs.map((a,i)=>{const b=el("button","","acc");b.type="button";b.setAttribute("aria-pressed",i===sel);
+ b.append(el("div",a.name),el("b",money(a.b.available)),el("div",spaced(a.no),"num"),el("div",a.b.held?"Reserved: "+money(a.b.held):"Zone: "+info.genesis.fee_table.zones[a.zone],"soft"));
+ b.onclick=()=>{sel=i;$("from").value=a.no;draw();fee();statement(a).catch(e=>say(e.message,true))};return b}));
+ if(!accs.length)$("accounts").append(el("p","No accounts yet. Open two, give them test money, and pay from one to the other.","soft"));
+ const f=$("from").value;$("from").replaceChildren(...accs.map(a=>new Option(a.name,a.no)));$("from").value=accs.some(a=>a.no===f)?f:(accs[sel]||{}).no||"";
+ $("tos").replaceChildren(...accs.map(a=>new Option(a.name,a.no)));$("grant").hidden=!info.demo||!accs.length;
+ holds=holds.filter(h=>h.until>info.utc_ms);
+ $("holds").replaceChildren(...holds.map(h=>{const d=el("div","","hold");d.append(el("span",`Reserved: ${money(h.amount)} from ${nameOf(h.from)} to ${nameOf(h.to)||spaced(h.to)}`));
+ const add=(t,op,who)=>{const b=el("button",t);b.type="button";b.onclick=()=>act(async()=>{await order(accs.find(a=>a.no===who),{op,txn:h.txn,account:who});holds=holds.filter(x=>x!==h);await save();return op===4?"Paid.":"Declined. The money is free again."});d.append(b)};
+ add("Complete (payer)",4,h.from);if(nameOf(h.to))add("Decline (receiver)",5,h.to);return d}))}
+async function statement(a){$("sttitle").textContent="Statement of "+a.name;const l=await read(a,"/entries");
+ $("st").replaceChildren(...l.map(e=>{const r=el("tr");r.append(el("td",e.position,"r"),el("td",new Date(e.utc_ms).toISOString().slice(0,19).replace("T"," ")),el("td",codes[e.code]||e.code),
+ el("td",e.corresponding?nameOf(e.corresponding)||spaced(e.corresponding):"","num"),el("td",(["","−","+"][e.direction])+money(e.amount),"r"),el("td",money(e.balance_after),"r"),el("td",e.hash.slice(0,12)+"…","num"));return r}))}
+function fee(){const t=info.genesis.fee_table,a=accs.find(x=>x.no===$("from").value),b=accs.find(x=>x.no===$("to").value.replace(/ /g,""));let s=`Highest fee per side: ${money(t.maximum/2)}.`;
+ if(a&&b&&a!==b){const band=t.bands.find(x=>t.km[a.zone][b.zone]<=x.max_km);let f=band?band.latency+band.processing+band.energy+band.staff+t.shared:t.maximum;f=Math.min(f+f%2,t.maximum);s=`Exact fee per side: ${money(f/2)}. It is taken once, on the next day.`}$("fee").textContent=s}
+let busy=false;async function act(fn){if(busy)return;busy=true;try{const t=await fn();await refresh();say(t)}catch(e){say(e.message,true)}busy=false}
+$("open").onsubmit=e=>{e.preventDefault();act(async()=>{const name=$("name").value.trim(),zone=Number($("zone").value),k=await crypto.subtle.generateKey("Ed25519",false,["sign","verify"]);
+ const pub=hex(await crypto.subtle.exportKey("raw",k.publicKey)),r=await order({key:k.privateKey},{op:1,zone,public_key:pub});accs.push({name,no:r.account,key:k.privateKey,zone});sel=accs.length-1;await save();$("name").value="";return `Account ${spaced(r.account)} is open.`})};
+$("pay").onsubmit=e=>{e.preventDefault();const hold=e.submitter&&e.submitter.value==="hold";act(async()=>{const a=accs.find(x=>x.no===$("from").value);if(!a)throw Error("Open an account first.");
+ const to=$("to").value.replace(/ /g,""),amount=parse($("amount").value);if(!/^\d{16}$/.test(to))throw Error("An account number has 16 digits.");
+ const x={op:hold?3:2,safety:1,account:a.no,payee:to,amount,code:1000};if(hold)x.hold_until=info.utc_ms+Date.now()-info.at+120000;
+ const r=await order(a,x);if(hold){holds.push({txn:r.txn,from:a.no,to,amount,until:x.hold_until});await save();return "Reserved. Nothing has moved yet."}
+ return `Paid ${money(amount)}. Receipt ${r.txn.slice(0,8)}… is signed by the server.`})};
+$("grant").onclick=()=>act(async()=>{for(const a of accs)await call("/demo/grant",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({account:a.no})});return "Everyone here got 100 of new test money."});
+$("from").onchange=$("to").oninput=fee;
+(async()=>{try{if(!crypto.subtle)throw Error("Open this page at http://127.0.0.1 or over HTTPS; the browser cannot sign otherwise.");
+ store=await db();info={...await call("/v1/info"),at:Date.now()};info.genesis.fee_table.zones.forEach((z,i)=>$("zone").append(new Option(z,i)));
+ const s=await load();if(s){accs=s.accs;holds=s.holds}await refresh();fee();setInterval(()=>{if(!busy)refresh().catch(e=>say(e.message,true))},5000)}catch(e){say(e.message,true)}})();
+</script></body></html>
