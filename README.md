@@ -1,14 +1,33 @@
-# Core Banking software, version 0.4 (in work)
+# Twolines
 
-A small, working version of the ledger core, the payment flow and the customer layer from the book. The core is one program with no outside libraries. The customer layer is a second program, and it uses SQLite.
+**An open source bank core that anyone can check. Try to lose one cent.**
 
-**Do not use it for real money.** Nobody outside this project has checked it.
+[![Five bank servers in a web page](docs/demo.gif)](https://skssourav.github.io/Hello-apps/Hello-Core-Banking/)
 
-## Try it in two minutes
+**[Open the demo in your browser](https://skssourav.github.io/Hello-apps/Hello-Core-Banking/)** and switch off the servers while people pay. The five servers in the page are the real program, not an animation.
+
+A payment is two lines in a book: one minus and one plus. Writing two lines costs almost nothing, so paying should cost almost nothing. That is where the name comes from. This project builds the bank core for that: a ledger that only grows, on several servers, with an audit that everyone can run again.
+
+- **The ledger only grows.** Every line holds the fingerprint of the line before it, so a changed line shows.
+- **A receipt means that at least three of five servers have saved the payment.** Two can burn down.
+- **Every order is signed by its owner.** The bank cannot spend your money, and the audit shows it if somebody tries.
+- **Small enough to read.** The core uses only the Go standard library.
+
+> **This is version 0.4, for testing. Do not use it for real money.** Nobody outside this project has checked it. An AI, Claude, wrote most of the code and tests, directed by the maintainer. That is one more reason why we want your eyes on it.
+
+## Help us
+
+- **[Lose or create one cent](CHALLENGE.md).** Break one of our five promises, and your name goes here.
+- **[Take a small first task](../../issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22).** Each one says where to look and when it is done.
+- **[Other ways to help](CONTRIBUTING.md),** also without code and in five minutes.
+
+## Try it on your computer
 
 You need [Go](https://go.dev/dl/) 1.27 or newer.
 
 ```
+git clone https://github.com/sksSourav/core-banking
+cd core-banking
 go build ./cmd/corebank
 ./corebank demo           a complete story with an audit, in the terminal
 ./corebank demo-copies    five servers crash one after the other; payments go on
@@ -19,6 +38,8 @@ go build ./cmd/corebank-customers
 ```
 
 On the web page, open two accounts, give them test money, and pay from one to the other.
+
+The core is one program, `corebank`. The customer layer is a second program, and it uses SQLite. The design comes from a book in simple English, which will open to readers soon.
 
 ## The core database
 
@@ -226,6 +247,7 @@ corebank scan-logs -dir bank/logs
 | `internal/audit` | The audit program; it does not use the ledger code |
 | `internal/fees` | The fee calculation |
 | `internal/customers`, `cmd/corebank-customers` | The customer layer; the only part with an outside library |
+| `cmd/corebank-web` | The demo in the browser: five servers with a pretended disk and network |
 | `internal/logs` | The four logs and the scanner |
 | `internal/api`, `internal/client`, `internal/auth` | Web interface, client, signatures |
 | `internal/e2e` | Tests of everything together |
