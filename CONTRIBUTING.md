@@ -6,6 +6,7 @@ You do not have to know banking, and you do not have to be an expert.
 | --- | --- |
 | 5 minutes | Break the bank [in your browser](https://skssourav.github.io/Hello-apps/Hello-Core-Banking/) and tell us what was strange or unclear |
 | 30 minutes | Read one file and open an issue for anything you do not understand. Unclear code is a mistake too |
+| An hour | Read a chapter of [the book](https://github.com/sksSourav/core-banking-book) and send a correction |
 | One evening | Take a [good first issue](../../issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22). Each one names the files and says when it is done |
 | A weekend | Try to [lose or create one cent](CHALLENGE.md) |
 | A server, a phone or a power meter | Measure something that we could not measure. See the issues with the label "measure" |
