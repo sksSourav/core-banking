@@ -1,6 +1,6 @@
 # Lose or create one cent
 
-We say that this software does not lose money. Please prove us wrong.
+We say that Twolines does not lose money. Please prove us wrong.
 
 ## Five promises
 

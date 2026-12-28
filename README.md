@@ -1,4 +1,4 @@
-# Core Banking
+# Twolines
 
 **An open source bank core that anyone can check. Try to lose one cent.**
 
@@ -6,7 +6,7 @@
 
 **[Open the demo in your browser](https://skssourav.github.io/Hello-apps/Hello-Core-Banking/)** and switch off the servers while people pay. The five servers in the page are the real program, not an animation.
 
-A payment is two lines in a book. Writing two lines costs almost nothing, so paying should cost almost nothing. This project builds the bank core for that: a ledger that only grows, on several servers, with an audit that everyone can run again.
+A payment is two lines in a book: one minus and one plus. Writing two lines costs almost nothing, so paying should cost almost nothing. That is where the name comes from. This project builds the bank core for that: a ledger that only grows, on several servers, with an audit that everyone can run again.
 
 - **The ledger only grows.** Every line holds the fingerprint of the line before it, so a changed line shows.
 - **A receipt means that at least three of five servers have saved the payment.** Two can burn down.
@@ -39,7 +39,7 @@ go build ./cmd/corebank-customers
 
 On the web page, open two accounts, give them test money, and pay from one to the other.
 
-The core is one program. The customer layer is a second program, and it uses SQLite. The design comes from a book in simple English, which will open to readers soon.
+The core is one program, `corebank`. The customer layer is a second program, and it uses SQLite. The design comes from a book in simple English, which will open to readers soon.
 
 ## The core database
 

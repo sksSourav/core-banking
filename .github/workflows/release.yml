@@ -22,4 +22,4 @@ jobs:
           cache: false
       - run: go test ./...
       - run: scripts/release.sh
-      - run: gh release create "$VERSION" dist/* --target "$GITHUB_SHA" --title "Core Banking $VERSION" --generate-notes --prerelease --notes "For testing only. Do not use it for real money."
+      - run: gh release create "$VERSION" dist/* --target "$GITHUB_SHA" --title "Twolines $VERSION" --generate-notes --prerelease --notes "For testing only. Do not use it for real money."
