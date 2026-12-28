@@ -19,6 +19,7 @@ A payment is two lines in a book: one minus and one plus. Writing two lines cost
 
 - **[Lose or create one cent](CHALLENGE.md).** Break one of our five promises, and your name goes here.
 - **[Take a small first task](../../issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22).** Each one says where to look and when it is done.
+- **[Read the book](https://github.com/sksSourav/core-banking-book)** and correct it. It explains why this project exists, and you need no code.
 - **[Other ways to help](CONTRIBUTING.md),** also without code and in five minutes.
 
 ## Try it on your computer
@@ -39,7 +40,7 @@ go build ./cmd/corebank-customers
 
 On the web page, open two accounts, give them test money, and pay from one to the other.
 
-The core is one program, `corebank`. The customer layer is a second program, and it uses SQLite. The design comes from a book in simple English, which will open to readers soon.
+The core is one program, `corebank`. The customer layer is a second program, and it uses SQLite. The design comes from [a free book in simple English](https://github.com/sksSourav/core-banking-book).
 
 ## The core database
 
