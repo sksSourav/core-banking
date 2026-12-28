@@ -1,3 +1,5 @@
 bin/
 corebank-data/
 *.key
+dist/
+corebank.wasm.gz
