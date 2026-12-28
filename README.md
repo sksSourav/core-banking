@@ -49,7 +49,7 @@ Data folders of version 0.1 cannot be opened with 0.2. Both are for testing only
 | Own history | Holders can read and check their own entries against the public fingerprint |
 | Four logs | Kernel, os, database, application; one format, with a scanner |
 
-## What is not in 0.1
+## What is not in it yet
 
 - Copies on other servers, and safety level Global. One disk holds everything.
 - More than one shard, moving an account, sub-accounts.
