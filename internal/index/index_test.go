@@ -42,7 +42,7 @@ func TestIndex(t *testing.T) {
 		delete(seen, f)
 	}
 	for f := range seen { // Windows cannot delete a file that is still open
-		if _, err := f.f.Stat(); !errors.Is(err, os.ErrClosed) {
+		if err := f.f.Close(); !errors.Is(err, os.ErrClosed) {
 			t.Fatal("a joined file was left open:", err)
 		}
 	}
