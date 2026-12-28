@@ -1,6 +1,6 @@
-# Core Banking software, version 0.3 (in work)
+# Core Banking software, version 0.4 (in work)
 
-A small, working version of the ledger core and payment flow from the book. It is one program with no outside libraries.
+A small, working version of the ledger core, the payment flow and the customer layer from the book. The core is one program with no outside libraries. The customer layer is a second program, and it uses SQLite.
 
 **Do not use it for real money.** Nobody outside this project has checked it.
 
@@ -13,6 +13,9 @@ go build ./cmd/corebank
 ./corebank demo           a complete story with an audit, in the terminal
 ./corebank demo-copies    five servers crash one after the other; payments go on
 ./corebank serve -demo    then open http://127.0.0.1:8080
+
+go build ./cmd/corebank-customers
+./corebank-customers demo    a couple, a river with a guardian, and a person who is forgotten
 ```
 
 On the web page, open two accounts, give them test money, and pay from one to the other.
@@ -56,6 +59,37 @@ corebank init -data bank -copies 5 -addresses 10.0.1.1:9100,10.0.2.1:9100,10.0.3
 
 This makes the folders `bank/server-1` to `bank/server-5`. Move each to its own server and start it there with `corebank serve -data server-1`. Without `-addresses` all five run on your computer. The programs for people accept several servers: `-url http://a:8080,http://b:8080`.
 
+## The customer layer
+
+The core knows only account numbers and keys. The program `corebank-customers` knows who owns which account. It is ring 1 of the book.
+
+- **Four kinds of customers:** a person, an organisation, a group such as a couple, and a protected being such as a child, an animal or a river. Only a person has a key. The others act through people.
+- **One account has exactly one customer,** and this never changes. When a new person joins a couple, the account number stays the same.
+- **Nobody is added without their yes.** A person is invited and accepts. Only a court can choose another guardian.
+- **It has its own ledger.** Each line says that an account got a customer, or that other people may act now. SQLite refuses to change or delete a line.
+- **The core holds a mark for each line:** an entry with the amount zero and a fingerprint. The fingerprint has a secret random part, so nobody can guess the customer from it. `corebank-customers audit` compares both ledgers, and changing one of them is not enough to hide anything.
+- **A person can be forgotten.** Names are encrypted, with one key for each person. To forget a person we delete the encrypted name, its key and the person's public key. The ledger lines stay, but the customer number in them leads to nobody.
+- **Nothing gets lost between the layers.** This layer saves an order before it sends it. If the core does not answer, the order waits and is sent again, and the core carries it out only once.
+
+It keeps three SQLite files: `customers.sqlite` (the ledger, without names), `people.sqlite` (encrypted names) and `keys.sqlite` (their keys). Do not keep backups of the last one with backups of the second one, or forgetting does not work.
+
+```
+corebank-customers serve -data customers -key bank/keys/customers.key     beside "corebank serve -data bank"
+corebank-customers me register -name "Anna"
+corebank-customers me open -wallet anna.json        then use "corebank wallet" with this file
+corebank-customers me show
+corebank-customers audit -data customers -core-data bank
+```
+
+**What it cannot do yet:**
+
+- The core still checks only the key of the account. So the rules for who may act count for this layer, but whoever has the wallet file can pay. When somebody leaves a group, this does not take the key from them.
+- A rule that all members must agree, a replacement for a lost key, freezes, and closing or moving an account.
+- It runs on one server. The core runs on several, but this layer has no copies yet.
+- The connection is plain HTTP, so it listens only on your own computer unless you change this. Put an encrypted connection in front of it.
+- There is no limit on requests, and nobody checks that a name is real or that a person registers only once.
+- Accounts can still be opened directly at the core. They have no customer, and the audit counts them.
+
 ## What works
 
 | Part of the book | In the software |
@@ -69,14 +103,15 @@ This makes the folders `bank/server-1` to `bank/server-5`. Move each to its own 
 | Daily fees | Two fee servers calculate the day before; both must agree |
 | Proof | Signed checkpoints, a witness program, and an audit program that answers yes or no |
 | Own history | Holders can read and check their own entries against the public fingerprint |
+| Customers | Persons, organisations, groups and protected beings; guardians; forgetting; a second ledger with marks in the core |
 | Four logs | Kernel, os, database, application; one format, with a scanner |
 
 ## What is not in it yet
 
-- The two copies abroad, and safety level Global. An order with this level is accepted, but it is only as safe as Standard.
+- The two copies abroad, and safety level Global. An order with this level is refused.
 - Adding or replacing a server while the system runs. The list of servers is fixed at the start.
 - More than one shard, moving an account, sub-accounts.
-- The customer ring, joint accounts, guardians, lost-key recovery, closing an account.
+- Payments that a group, an organisation or a guardian signs together, lost-key recovery, closing an account.
 - Freezes and the living allowance.
 - Changing the fee table, the 90-day notice, the fee reserve.
 - Invoices, taxes, currency exchange, open servers.
@@ -89,8 +124,9 @@ This makes the folders `bank/server-1` to `bank/server-5`. Move each to its own 
 2. **All daily fees go to one fee account.** The book gives each account its own fee sub-account.
 3. **A correction has no fee.** Otherwise a full refund could fail because of the fee.
 4. **Own log instead of TigerBeetle.** The core, its files and its index are about 4,000 lines, so one person can read them.
-5. **All servers have the operator key,** because each one signs the same checkpoints. In real use this key belongs in special hardware.
-6. **Witnesses keep their own copy of the checkpoints** and raise an alarm if history changes. They do not sign yet, so the "five of seven" rule is missing.
+5. **The customer layer writes its marks with its own key.** This is the seventh key of the system, and it can do nothing else.
+6. **All servers have the operator key,** because each one signs the same checkpoints. In real use this key belongs in special hardware.
+7. **Witnesses keep their own copy of the checkpoints** and raise an alarm if history changes. They do not sign yet, so the "five of seven" rule is missing.
 
 ## Measured speed
 
@@ -121,6 +157,8 @@ Five servers, measured with version 0.3 and `corebank bench -copies 5`. All five
 | Time for one payment when nothing else happens | 0.5 to 0.6 milliseconds | 22 milliseconds |
 | The leader crashes: time until the next payment | 1.2 to 1.3 seconds | 1.3 to 1.6 seconds |
 
+The customer layer opens about 600 accounts per second on the same server, with the marks. Ordinary payments do not go through it.
+
 The distance was simulated by waiting. We have not tested with servers in different cities.
 
 ## Tests
@@ -132,6 +170,9 @@ The distance was simulated by waiting. We have not tested with servers in differ
 - Five servers for 25 seconds while messages get lost, come late or twice, servers are cut off, and one, two or all five lose their power at the same moment. Whatever was not saved to disk is really thrown away. Every receipt must hold, nobody may read an old balance, and at the end all ledgers must be the same, byte for byte.
 - A server gives only one vote, also after a crash. A leader with a wrong clock or a wrong result is refused. A stranger without a key cannot connect.
 - Two days of payments and holds with small files, clean stops, crashes, and lost or damaged snapshots and indexes. Every order is sent again at the end and must get its first receipt.
+- 90 accounts are opened while answers between the customer layer and the core get lost, marks grow too old, and the layer restarts. Each account must have one customer, and each line exactly one mark.
+- A person is forgotten. The name, its key and the public key must be in no file any more.
+- The customer ledger is changed in six ways, also with correct new hashes. The check must notice each one.
 - The log is cut at every byte, and every byte is changed.
 - The disk fails during a write.
 - A dishonest operator changes a payment, leaves one out, creates secret money, or takes a fee that is too high. The audit must notice each one. A payment that was left out shows only with a receipt or a witness.
@@ -145,7 +186,7 @@ The tests run on Linux, Windows and macOS. Not tested: a real power cut, many da
 - The fee program reads the whole ledger for each day.
 - If the last batch on the disk is damaged before a checkpoint covers it, it looks like a crash. It is set aside in a file and the server warns. Checkpoints come every 10 seconds.
 - If the leader changes between the two fee servers, the first one must run again.
-- `init` puts all six keys in one folder. In real use they belong to different people.
+- `init` puts all seven keys in one folder. In real use they belong to different people.
 
 ## A full system by hand
 
@@ -184,6 +225,7 @@ corebank scan-logs -dir bank/logs
 | `internal/copies` | The connection between the servers, and their folders |
 | `internal/audit` | The audit program; it does not use the ledger code |
 | `internal/fees` | The fee calculation |
+| `internal/customers`, `cmd/corebank-customers` | The customer layer; the only part with an outside library |
 | `internal/logs` | The four logs and the scanner |
 | `internal/api`, `internal/client`, `internal/auth` | Web interface, client, signatures |
 | `internal/e2e` | Tests of everything together |

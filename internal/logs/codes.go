@@ -59,4 +59,6 @@ var Codes = map[string]string{
 	"A3010": "a request could not be read",
 	"A3011": "the two fee servers got different results; nothing was posted",
 	"A3012": "internal error in the server",
+	"A3013": "the customer layer cannot reach the core; its orders wait",
+	"A3014": "the core refused a mark of the customer layer",
 }

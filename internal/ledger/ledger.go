@@ -38,7 +38,7 @@ var (
 	ErrAmount     = refuse("bad_amount", "the amount must be above zero and at least as large as one side's fee share")
 	ErrMoney      = refuse("not_enough_money", "the available balance does not cover the amount and the fee share")
 	ErrCode       = refuse("bad_code", "this transaction code is not allowed here")
-	ErrGlobal     = refuse("no_global", "safety level Global needs copies abroad; version 0.1 has none")
+	ErrGlobal     = refuse("no_global", "safety level Global needs copies abroad; there are none yet")
 	ErrZone       = refuse("no_zone", "the home zone does not exist")
 	ErrNoHold     = refuse("no_hold", "there is no open hold with this number for this account")
 	ErrHoldTime   = refuse("bad_hold_time", "a hold must end in the future and within 24 hours")
@@ -199,6 +199,8 @@ func (c *Core) apply(o *Order, digest Short, now int64) error {
 		return c.issue(o, digest, now)
 	case OpFee:
 		return c.fee(o, now)
+	case OpMark:
+		return c.mark(o, digest, now)
 	}
 	return ErrBadOrder
 }
@@ -422,6 +424,25 @@ func (c *Core) issue(o *Order, digest Short, now int64) error {
 	c.txns[o.Txn] = Tx{Digest: digest, State: Done}
 	c.move(issuance, to, 0, Entry{Txn: o.Txn, UTCms: now, Amount: o.Amount, Code: CodeIssue,
 		Safety: Standard, Narration: o.Narration})
+	return nil
+}
+
+// mark writes a line without money. Its narration is a hash; the core does not
+// know what it stands for.
+func (c *Core) mark(o *Order, digest Short, now int64) error {
+	if !only(o, Order{Safety: Standard, Account: o.Account, Code: o.Code, Narration: o.Narration}) ||
+		o.Role != RoleCustomers || o.Narration == (Hash{}) {
+		return ErrBadOrder
+	}
+	if !MarkCodes[o.Code] {
+		return ErrCode
+	}
+	i, ok := c.index[o.Account]
+	if !ok || i == issuance || i == feeSlot {
+		return ErrNoAccount
+	}
+	c.txns[o.Txn] = Tx{Digest: digest, State: Done}
+	c.write(i, Entry{Txn: o.Txn, UTCms: now, Code: o.Code, Safety: Standard, Narration: o.Narration})
 	return nil
 }
 

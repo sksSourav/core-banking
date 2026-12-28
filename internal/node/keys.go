@@ -14,7 +14,7 @@ import (
 
 // KeyNames are the keys that "init" creates. A running server needs only
 // "operator"; the others belong to other people on other machines.
-var KeyNames = []string{"operator", "issuer1", "issuer2", "court", "fee1", "fee2"}
+var KeyNames = []string{"operator", "issuer1", "issuer2", "court", "fee1", "fee2", "customers"}
 
 // Public gives the public half of a key.
 func Public(k ed25519.PrivateKey) Hash { return Hash(k.Public().(ed25519.PublicKey)) }

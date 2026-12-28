@@ -108,7 +108,7 @@ func (n *Node) recall(b *store.Batch) error {
 			if err != nil {
 				return &store.Damage{Offset: b.Offset, Text: err.Error()}
 			}
-			if s.Op == OpPay || s.Op == OpOpen || s.Op == OpIssue {
+			if s.Op == OpPay || s.Op == OpOpen || s.Op == OpIssue || s.Op == OpMark {
 				if i+1 >= len(b.Records) {
 					return &store.Damage{Offset: b.Offset, Text: "an entry is missing"}
 				}
