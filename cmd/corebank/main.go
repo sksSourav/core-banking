@@ -1,4 +1,4 @@
-// Command corebank is the whole of version 0.1 in one program.
+// Command corebank is the whole system in one program.
 package main
 
 import (
@@ -20,21 +20,25 @@ import (
 	"corebank/internal/api"
 	"corebank/internal/audit"
 	"corebank/internal/client"
+	"corebank/internal/copies"
 	"corebank/internal/fees"
 	. "corebank/internal/format"
 	"corebank/internal/logs"
 	"corebank/internal/node"
 )
 
-const usage = `corebank 0.2 - a small, immutable ledger core
+const usage = `corebank 0.3 - a small, immutable ledger core
 
 Try it
   corebank demo                    a complete story in a temporary folder
+  corebank demo-copies             five servers crash one after the other
   corebank serve -demo             server with a web page and free test money
 
 Run a system
   corebank init   -data DIR        create a new system and its keys
   corebank serve  -data DIR        start the server
+  corebank init   -data DIR -copies 5    a system on five servers; each gets a folder
+  corebank rebuild -data DIR             get a damaged copy again from the other servers
   corebank issue  -data DIR -to ACCOUNT -amount 100
   corebank fees   -data DIR -key FILE [-day 2026-12-26]   one fee server (run it with both keys)
   corebank witness -file FILE      keep an independent copy of the checkpoints
@@ -52,9 +56,9 @@ Add -h after a command to see its options.
 `
 
 func main() {
-	cmds := map[string]func([]string) error{"init": cmdInit, "serve": cmdServe, "issue": cmdIssue, "fees": cmdFees,
+	cmds := map[string]func([]string) error{"init": cmdInit, "rebuild": cmdRebuild, "serve": cmdServe, "issue": cmdIssue, "fees": cmdFees,
 		"witness": cmdWitness, "wallet": cmdWallet, "audit": cmdAudit, "scan-logs": cmdScan,
-		"import-log": cmdImport, "bench": cmdBench, "demo": cmdDemo}
+		"import-log": cmdImport, "bench": cmdBench, "demo": cmdDemo, "demo-copies": cmdDemoCopies}
 	if len(os.Args) < 2 || cmds[os.Args[1]] == nil {
 		fmt.Print(usage)
 		if len(os.Args) > 1 && os.Args[1] != "help" {
@@ -95,17 +99,65 @@ func cmdInit(args []string) error {
 	f := set("init")
 	data := f.String("data", "corebank-data", "data folder")
 	currency := f.String("currency", "TEST", "currency code; one system has one currency")
+	servers := f.Int("copies", 1, "number of servers that keep the ledger: 1, 3, 5 or 7")
+	addrs := f.String("addresses", "", "addresses for the connection between the servers, with commas (default: this computer, ports from 9101)")
 	limit := f.String("yearly-limit", "1000000000", "most new money per year")
 	table := f.String("fee-table", "", "JSON file with the fee table (default: an example)")
 	if err := parse(f, args); err != nil {
 		return err
 	}
+	if *servers < 1 || *servers%2 == 0 || *servers > 7 {
+		return errors.New("-copies must be 1, 3, 5 or 7")
+	}
 	g, err := initSystem(*data, *currency, *limit, *table)
 	if err != nil {
 		return err
 	}
+	if *servers != 1 {
+		if err := initCopies(*data, g, *servers, *addrs); err != nil {
+			return err
+		}
+	}
 	fmt.Printf("New %s system in %s\nIssuance account %s\nFee account      %s\n", g.Currency, *data, g.IssuanceAccount, g.FeeAccount)
+	if *servers != 1 {
+		fmt.Printf("\nEach server has its own folder: %s to %s.\nMove each folder to its server and start it there with \"corebank serve -data FOLDER\".\nThe folder %s/keys holds six keys. Give them to the people they belong to and\nremove them from this computer.\n",
+			copies.Folder(*data, 1), copies.Folder(*data, *servers), *data)
+		return nil
+	}
 	fmt.Printf("\nThe folder %s/keys holds six keys. The server needs only operator.key.\nGive the others to the people they belong to and remove them from this computer.\n", *data)
+	return nil
+}
+
+// initCopies makes one folder for each server and takes the ledger out of data,
+// so that nobody starts a server there by mistake.
+func initCopies(data string, g *Genesis, servers int, addrs string) error {
+	list := strings.Split(addrs, ",")
+	if addrs == "" {
+		list = nil
+		for i := range servers {
+			list = append(list, fmt.Sprintf("127.0.0.1:%d", 9101+i))
+		}
+	}
+	if len(list) != servers {
+		return fmt.Errorf("%d servers need %d addresses", servers, servers)
+	}
+	if err := copies.Create(data, g, list); err != nil {
+		return err
+	}
+	return os.RemoveAll(node.LogPath(data))
+}
+
+func cmdRebuild(args []string) error {
+	f := set("rebuild")
+	data := f.String("data", "", "data folder of one server of a group; stop the server first")
+	if err := parse(f, args); err != nil {
+		return err
+	}
+	aside, err := node.Rebuild(*data, time.Now().UnixMilli())
+	if err != nil {
+		return err
+	}
+	fmt.Printf("The old files are in %s.\nStart the server again. It gets the whole ledger from the others and checks every byte.\n", aside)
 	return nil
 }
 
@@ -156,12 +208,12 @@ func cmdServe(args []string) error {
 		return err
 	}
 	defer app.Close()
-	n, err := node.Open(*data, node.Options{CheckpointEvery: *every, SnapshotEvery: *snap, SegmentSize: *size, Full: *full, Log: db})
+	h, err := copies.Open(*data, node.Options{CheckpointEvery: *every, SnapshotEvery: *snap, SegmentSize: *size, Full: *full, Log: db})
 	if err != nil {
 		return err
 	}
-	defer n.Close()
-	s := &api.Server{N: n, Log: app}
+	defer h.Close()
+	s := &api.Server{N: h.Node, Log: app, Forward: h.Forward()}
 	if *demo {
 		for _, k := range []string{"issuer1", "issuer2"} {
 			key, err := node.LoadKey(node.KeyPath(*data, k))
@@ -172,14 +224,18 @@ func cmdServe(args []string) error {
 		}
 		app.Write(logs.Warning, "A3009", "", nil)
 	}
-	h := &http.Server{Addr: *addr, Handler: s.Handler(), ReadTimeout: 30 * time.Second, WriteTimeout: 60 * time.Second,
+	outer, inner := s.Handlers()
+	if err := h.Serve(inner); err != nil {
+		return err
+	}
+	web := &http.Server{Addr: *addr, Handler: outer, ReadTimeout: 30 * time.Second, WriteTimeout: 60 * time.Second,
 		IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 16 << 10}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	fail := make(chan error, 1)
-	go func() { fail <- h.ListenAndServe() }()
+	go func() { fail <- web.ListenAndServe() }()
 	app.Write(logs.Info, "A3007", "", nil)
-	fmt.Printf("corebank %s, currency %s, http://%s\n", api.Version, n.G.Currency, *addr)
+	fmt.Printf("corebank %s, currency %s, http://%s\n", api.Version, h.Node().G.Currency, *addr)
 	select {
 	case err := <-fail:
 		return err
@@ -188,7 +244,7 @@ func cmdServe(args []string) error {
 	fmt.Println("stopping")
 	c, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	h.Shutdown(c)
+	web.Shutdown(c)
 	app.Write(logs.Info, "A3008", "", nil)
 	return nil
 }

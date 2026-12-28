@@ -41,6 +41,8 @@ const (
 	RecEntry   = 3 // place of the account's entry before it (8 bytes), then the 256-byte entry
 	RecEnded   = 4 // a hold was completed, released or expired
 	RecPay     = 5 // proof of a payment; the rest of the order is in the debit entry after it
+	RecLeader  = 6 // a server began to lead: term (8 bytes), number of the server (4 bytes)
+	RecSeal    = 7 // every copy signs a checkpoint after this batch: its number (8 bytes)
 
 	entryData = 8 + EntrySize
 
@@ -533,9 +535,11 @@ func (l *Log) Pending() int { return len(l.buf) - headerSize }
 
 // Commit seals the batch, writes it and waits until the disk has it. After any
 // error the log refuses more writes: the state of the disk is then unknown.
-func (l *Log) Commit(now int64) error {
+// send, if given, gets its own copy of the bytes before they are written, so that
+// other servers can save them at the same time.
+func (l *Log) Commit(now int64, send func(from Cursor, data []byte, to Cursor)) error {
 	if l.broken {
-		return errors.New("the log stopped after a disk error")
+		return errBroken
 	}
 	if l.count == 0 {
 		return nil
@@ -554,28 +558,183 @@ func (l *Log) Commit(now int64) error {
 	copy(h[32:], l.at.Hash[:])
 	sum := Hash(sha256.Sum256(l.buf))
 	l.buf = append(l.buf, sum[:]...)
+	to := Cursor{l.at.Offset + int64(len(l.buf)), l.at.Seq + 1, now, sum}
+	if send != nil {
+		send(l.at, bytes.Clone(l.buf), to)
+	}
+	return l.save(to, true)
+}
+
+var errBroken = errors.New("the log stopped after a disk error")
+
+// save writes the finished batch in buf.
+func (l *Log) save(to Cursor, sync bool) error {
 	if _, err := l.f.Write(l.buf); err != nil {
 		l.broken = true
 		return err
 	}
-	if err := l.f.Sync(); err != nil {
-		l.broken = true
-		return err
+	if sync {
+		if err := l.f.Sync(); err != nil {
+			l.broken = true
+			return err
+		}
 	}
-	l.at = Cursor{l.at.Offset + int64(len(l.buf)), l.at.Seq + 1, now, sum}
 	l.mu.Lock()
+	l.at = to
 	last := &l.segs[len(l.segs)-1]
 	last.size = l.at.Offset - last.start
 	full := last.size >= l.Limit
 	l.mu.Unlock()
 	l.reset()
-	if full {
-		if err := l.rotate(); err != nil {
+	if !full {
+		return nil
+	}
+	if !sync {
+		if err := l.f.Sync(); err != nil {
 			l.broken = true
 			return err
 		}
 	}
+	if err := l.rotate(); err != nil {
+		l.broken = true
+		return err
+	}
 	return nil
+}
+
+// Append saves whole batches that another server sent. fn checks each batch
+// before it is written; if it refuses one, the log takes no more.
+func (l *Log) Append(data []byte, fn func(*Batch) error) error {
+	if l.broken {
+		return errBroken
+	}
+	r := &reader{r: bufio.NewReaderSize(bytes.NewReader(data), 1<<16), at: l.at}
+	for {
+		b, err := r.next()
+		if err == io.EOF {
+			break
+		}
+		if err == nil {
+			// fn may look up entries of this batch, so it must be in buf already.
+			l.buf = append(l.buf[:0], r.buf[:b.End.Offset-b.Offset]...)
+			err = fn(b)
+		}
+		if err == nil {
+			err = l.save(b.End, false)
+		}
+		if err != nil {
+			l.broken = true
+			return err
+		}
+	}
+	if err := l.f.Sync(); err != nil {
+		l.broken = true
+		return err
+	}
+	return nil
+}
+
+// Next reads the header and the hash of the first batch in data.
+func Next(from Cursor, data []byte) (to Cursor, err error) {
+	be := binary.BigEndian
+	if len(data) < headerSize+hashSize || !bytes.Equal(data[:4], magic) {
+		return to, errors.New("not a batch")
+	}
+	size := int(be.Uint32(data[24:]))
+	if size > MaxBody || len(data) < headerSize+size+hashSize {
+		return to, errors.New("not a whole batch")
+	}
+	n := headerSize + size + hashSize
+	return Cursor{from.Offset + int64(n), be.Uint64(data[8:]), int64(be.Uint64(data[16:])), Hash(data[n-hashSize : n])}, nil
+}
+
+// Batches reads whole batches from a cursor on: at least one, and no more than
+// about max bytes. Any goroutine may call it.
+func (l *Log) Batches(from Cursor, max int) (data []byte, to Cursor, err error) {
+	to = from
+	for len(data) == 0 || len(data) < max {
+		var h [headerSize]byte
+		if err := l.readAt(h[:], to.Offset); err != nil {
+			if len(data) > 0 {
+				return data, to, nil // the end of the log
+			}
+			return nil, from, err
+		}
+		size := int(binary.BigEndian.Uint32(h[24:]))
+		if !bytes.Equal(h[:4], magic) || size > MaxBody {
+			return nil, from, &Damage{to.Offset, "no batch at this place"}
+		}
+		if len(data) > 0 && len(data)+size > max {
+			break
+		}
+		at := len(data)
+		data = append(data, make([]byte, headerSize+size+hashSize)...)
+		if err := l.readAt(data[at:], to.Offset); err != nil {
+			return nil, from, err
+		}
+		next, err := Next(to, data[at:])
+		if err != nil {
+			return nil, from, err
+		}
+		to = next
+	}
+	return data, to, nil
+}
+
+// Has reports whether this log contains exactly the history up to a cursor.
+// Because the hashes are chained, one comparison is enough. Any goroutine may
+// call it.
+func (l *Log) Has(c Cursor) bool {
+	l.mu.RLock()
+	head := l.at
+	l.mu.RUnlock()
+	if c.Offset >= head.Offset {
+		return c == head
+	}
+	var h [headerSize]byte
+	if c.Offset < 0 || l.readAt(h[:], c.Offset) != nil {
+		return false
+	}
+	return bytes.Equal(h[:4], magic) && binary.BigEndian.Uint64(h[8:]) == c.Seq+1 && Hash(h[32:64]) == c.Hash
+}
+
+// Cut closes the log and removes everything after a cursor. It is only for
+// batches that were never confirmed; they are kept in side files.
+func (l *Log) Cut(at Cursor) error {
+	l.broken = true
+	if err := l.f.Close(); err != nil {
+		return err
+	}
+	for i := len(l.segs) - 1; i >= 0; i-- {
+		s := l.segs[i]
+		if s.start+s.size <= at.Offset {
+			break
+		}
+		if err := os.Chmod(s.path, 0o600); err != nil {
+			return err
+		}
+		f, err := os.OpenFile(s.path, os.O_RDWR, 0o600)
+		if err != nil {
+			return err
+		}
+		keep := max(0, at.Offset-s.start)
+		err = saveTail(f, keep, s.size-keep, fmt.Sprintf("%s.cut-%d", s.path, l.at.Seq))
+		if err == nil {
+			if err = f.Truncate(keep); err == nil {
+				err = f.Sync()
+			}
+		}
+		f.Close()
+		if err != nil {
+			return err
+		}
+		if keep == 0 && i > 0 {
+			if err := os.Remove(s.path); err != nil {
+				return err
+			}
+		}
+	}
+	return SyncDir(l.dir)
 }
 
 // rotate seals the current file and starts the next one.
@@ -589,24 +748,21 @@ func (l *Log) rotate() error {
 		f.Close()
 		return err
 	}
-	old := l.segs[len(l.segs)-1].path
-	if err := l.f.Close(); err != nil {
-		f.Close()
-		return err
-	}
-	if err := os.Chmod(old, 0o400); err != nil {
-		f.Close()
-		return err
-	}
 	var w File = f
 	if l.Wrap != nil {
 		w = l.Wrap(f)
 	}
+	path := l.segs[len(l.segs)-1].path
 	l.mu.Lock()
+	old := l.f
 	l.f = w
 	l.segs = append(l.segs, next)
 	l.mu.Unlock()
-	return nil
+	// Nobody reads through the old file any more; readers open it by its name.
+	if err := old.Close(); err != nil {
+		return err
+	}
+	return os.Chmod(path, 0o400)
 }
 
 // Use applies Wrap to the open file. Tests call it once after Open.

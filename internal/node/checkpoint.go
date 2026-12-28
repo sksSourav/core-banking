@@ -10,6 +10,7 @@ import (
 
 	. "corebank/internal/format"
 	"corebank/internal/logs"
+	"corebank/internal/store"
 )
 
 // ReadCheckpoints reads a checkpoint file and checks its chain and signatures.
@@ -54,60 +55,75 @@ func (n *Node) openCheckpoints() ([]Checkpoint, error) {
 	return cps, err
 }
 
-// seal copies the account positions and makes a checkpoint in the background,
-// so that payments do not wait for it. Only the deciding goroutine calls it.
-func (n *Node) seal(wait bool) {
+// unsealed is a checkpoint that the ledger asks for. Every copy makes it from its
+// own accounts. The content and the key are the same, so the result is the same.
+type unsealed struct {
+	number uint64
+	at     store.Cursor
+	leaves []Leaf
+}
+
+// wantSeal copies the account positions after a batch that asks for a checkpoint.
+func (n *Node) wantSeal(at store.Cursor) {
 	n.lastSeal = time.Now()
-	if n.cpFailed.Load() {
-		return
+	if last := n.sealed.Load(); last != nil && last.Number >= n.seals {
+		return // made before a restart
 	}
-	head := n.log.Head()
-	seq, hash := head.Seq, head.Hash
-	if last := n.sealed.Load(); !wait && last != nil && last.Batch == seq {
-		return
-	}
-	if wait {
-		<-n.sealing
-	} else {
-		select {
-		case <-n.sealing:
-		default:
-			return // the one before is still being made
+	n.unsealed = append(n.unsealed, unsealed{n.seals, at, n.core.Leaves()})
+}
+
+// sealNext makes the oldest checkpoint whose batch is confirmed, in the
+// background, so that payments do not wait for it. With wait it makes them all.
+func (n *Node) sealNext(wait bool) {
+	for len(n.unsealed) > 0 && n.unsealed[0].at.Seq <= n.known.Seq {
+		if wait || len(n.unsealed) > 4 {
+			<-n.sealing
+		} else {
+			select {
+			case <-n.sealing:
+			default:
+				return // the one before is still being made
+			}
 		}
+		u := n.unsealed[0]
+		n.unsealed = n.unsealed[1:]
+		go func() {
+			defer func() { n.sealing <- struct{}{} }()
+			if !n.cpFailed.Load() {
+				n.seal(u)
+			}
+		}()
 	}
+}
+
+func (n *Node) seal(u unsealed) {
 	last := n.sealed.Load()
-	if last != nil && last.Batch == seq {
-		n.sealing <- struct{}{}
-		return
-	}
-	s := &Sealed{Checkpoint: Checkpoint{Shard: Shard, Number: 1, UTCms: n.now, Batch: seq, BatchHash: hash}}
+	s := &Sealed{Checkpoint: Checkpoint{Shard: Shard, Number: 1, UTCms: u.at.UTCms, Batch: u.at.Seq, BatchHash: u.at.Hash}}
 	if last != nil {
 		s.Number, s.Previous = last.Number+1, last.Checkpoint.Hash()
 	}
-	leaves := n.core.Leaves()
-	work := func() {
-		defer func() { n.sealing <- struct{}{} }()
-		s.Tree = NewTree(leaves)
-		s.Root = s.Tree.Root()
-		s.Sign(n.key)
-		b, _ := json.Marshal(s.Checkpoint)
-		_, err := n.cpFile.Write(append(b, '\n'))
-		if err == nil {
-			err = n.cpFile.Sync()
-		}
-		if err != nil {
-			n.cpFailed.Store(true) // the file may end in half a line; a restart repairs it
-			n.opt.Log.Write(logs.Critical, "D2011", "", nil)
-			return
-		}
-		n.sealed.Store(s)
-		n.opt.Log.Write(logs.Info, "D2006", "", map[string]any{"number": s.Number, "batch": s.Batch, "accounts": len(leaves)})
+	fail := func() {
+		n.cpFailed.Store(true) // the file may end in half a line; a restart repairs it
+		n.opt.Log.Write(logs.Critical, "D2011", "", nil)
 	}
-	if wait {
-		work()
-	} else {
-		go work()
+	if s.Number != u.number {
+		fail()
+		return
 	}
+	s.Tree = NewTree(u.leaves)
+	s.Root = s.Tree.Root()
+	s.Sign(n.key)
+	b, _ := json.Marshal(s.Checkpoint)
+	_, err := n.cpFile.Write(append(b, '\n'))
+	if err == nil {
+		err = n.cpFile.Sync()
+	}
+	if err != nil {
+		fail()
+		return
+	}
+	n.sealed.Store(s)
+	n.opt.Log.Write(logs.Info, "D2006", "", map[string]any{"number": s.Number, "batch": s.Batch, "accounts": len(u.leaves)})
 }
 
 // Sealed gives the newest checkpoint.

@@ -11,41 +11,81 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"corebank/internal/api"
 	. "corebank/internal/format"
 )
 
-// Client talks to one server.
+const patience = 15 * time.Second
+
+// Client talks to one server, or to a group of servers with the same ledger.
 type Client struct {
-	URL  string
+	URLs []string
 	HTTP *http.Client
 	G    Genesis
 	Now  func() int64
+	// Patience is how long to go on with the next server when one does not
+	// answer. Sending the same signed order again is safe: it is paid only once.
+	Patience time.Duration
+
+	at atomic.Uint32 // the server that answered last
 }
 
-// Dial reads the server's public information.
+// Dial reads the server's public information. url may name several servers, with
+// commas between them.
 func Dial(url string) (*Client, error) {
-	c := &Client{URL: url, HTTP: &http.Client{Timeout: 30 * time.Second}, Now: func() int64 { return time.Now().UnixMilli() }}
+	c := &Client{URLs: strings.Split(url, ","), HTTP: &http.Client{Timeout: 30 * time.Second}, Now: func() int64 { return time.Now().UnixMilli() }}
+	if len(c.URLs) > 1 {
+		c.Patience = patience
+	}
 	i, err := c.Info()
 	if err != nil {
 		return nil, err
 	}
 	c.G = i.Genesis
+	if len(i.Copies) > 1 { // when one of them fails, the others choose a new leader
+		c.Patience = patience
+	}
 	return c, nil
 }
 
+// errAgain means that another server, or a later moment, can bring an answer.
+type errAgain struct{ error }
+
 func (c *Client) do(method, path string, body, out any, head map[string]string) error {
-	var r io.Reader
+	var b []byte
 	if body != nil {
-		b, err := json.Marshal(body)
-		if err != nil {
+		var err error
+		if b, err = json.Marshal(body); err != nil {
 			return err
 		}
-		r = bytes.NewReader(b)
 	}
-	q, err := http.NewRequest(method, c.URL+path, r)
+	for end, i := time.Now().Add(c.Patience), 1; ; i++ {
+		at := c.at.Load()
+		err := c.once(c.URLs[int(at)%len(c.URLs)], method, path, b, out, head)
+		again, ok := err.(errAgain)
+		if !ok {
+			return err
+		}
+		c.at.CompareAndSwap(at, at+1)
+		if i >= len(c.URLs) {
+			if time.Now().After(end) {
+				return again.error
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+}
+
+func (c *Client) once(url, method, path string, body []byte, out any, head map[string]string) error {
+	var r io.Reader
+	if body != nil {
+		r = bytes.NewReader(body)
+	}
+	q, err := http.NewRequest(method, url+path, r)
 	if err != nil {
 		return err
 	}
@@ -54,17 +94,21 @@ func (c *Client) do(method, path string, body, out any, head map[string]string) 
 	}
 	p, err := c.HTTP.Do(q)
 	if err != nil {
-		return err
+		return errAgain{err}
 	}
 	defer p.Body.Close()
 	b, err := io.ReadAll(p.Body)
 	if err != nil {
-		return err
+		return errAgain{err}
 	}
 	if p.StatusCode != http.StatusOK {
 		var f api.Failure
 		if json.Unmarshal(b, &f) == nil && f.Code != "" {
-			return fmt.Errorf("%s (%s)", f.Text, f.Code)
+			err = fmt.Errorf("%s (%s)", f.Text, f.Code)
+			if p.StatusCode == http.StatusServiceUnavailable {
+				err = errAgain{err}
+			}
+			return err
 		}
 		return errors.New(p.Status)
 	}

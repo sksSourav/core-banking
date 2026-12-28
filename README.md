@@ -1,8 +1,8 @@
-# Core Banking software, version 0.2 (in work)
+# Core Banking software, version 0.3 (in work)
 
 A small, working version of the ledger core and payment flow from the book. It is one program with no outside libraries.
 
-**Do not use it for real money.** It keeps only one copy of the data, and nobody outside this project has checked it.
+**Do not use it for real money.** Nobody outside this project has checked it.
 
 ## Try it in two minutes
 
@@ -11,6 +11,7 @@ You need [Go](https://go.dev/dl/) 1.27 or newer.
 ```
 go build ./cmd/corebank
 ./corebank demo           a complete story with an audit, in the terminal
+./corebank demo-copies    five servers crash one after the other; payments go on
 ./corebank serve -demo    then open http://127.0.0.1:8080
 ```
 
@@ -32,7 +33,28 @@ It is made for one job, so it can do that job fast and cannot do anything else. 
 - **A number is used only once, forever.** Each transaction number has its time inside and must be used within 10 minutes. After that the core refuses it as new, so it can forget it. The index still finds it, so a late repeat gets its first receipt.
 - **A quick start trusts the signed snapshot.** It does not read old files again. `corebank serve -full` and `corebank audit` read everything.
 
-Data folders of version 0.1 cannot be opened with 0.2. Both are for testing only.
+Data folders of version 0.1 cannot be opened any more. All versions are for testing only.
+
+## Copies on five servers
+
+A system can run on one server, or on 3, 5 or 7 servers that all hold the whole ledger. We describe five.
+
+- **One server leads.** It puts the payments in a row and sends each batch to the others.
+- **A receipt means that at least three servers have saved the payment.** Two servers can burn down and nothing is lost.
+- **Every server checks for itself.** Before it saves a batch, it carries out each order again. If one byte differs, it does not save the batch and stops. It does not check the signatures again; the audit does.
+- **When the leader fails, the others choose a new one.** This takes about one to two seconds. The phone sends the same order again and is paid once. Any server accepts requests and passes them to the leader.
+- **With only two servers left, everything stops.** No receipt is better than a wrong one.
+- **Nobody sees old balances.** A leader that cannot reach the others stops answering before they can choose a new one.
+- **A server whose clock is more than 5 seconds wrong cannot lead.**
+- **A damaged copy does not start.** `corebank rebuild` moves its files aside, and it gets the whole ledger again from the others. It does not vote until it has everything.
+
+The servers talk over TLS 1.3, and each one must prove that it has the key in `copies.json`. The method is Raft, by Diego Ongaro and John Ousterhout (2014). Because our batches are chained by hashes, comparing one hash is enough to see that two servers have the same history.
+
+```
+corebank init -data bank -copies 5 -addresses 10.0.1.1:9100,10.0.2.1:9100,10.0.3.1:9100,10.0.4.1:9100,10.0.5.1:9100
+```
+
+This makes the folders `bank/server-1` to `bank/server-5`. Move each to its own server and start it there with `corebank serve -data server-1`. Without `-addresses` all five run on your computer. The programs for people accept several servers: `-url http://a:8080,http://b:8080`.
 
 ## What works
 
@@ -51,22 +73,24 @@ Data folders of version 0.1 cannot be opened with 0.2. Both are for testing only
 
 ## What is not in it yet
 
-- Copies on other servers, and safety level Global. One disk holds everything.
+- The two copies abroad, and safety level Global. An order with this level is accepted, but it is only as safe as Standard.
+- Adding or replacing a server while the system runs. The list of servers is fixed at the start.
 - More than one shard, moving an account, sub-accounts.
 - The customer ring, joint accounts, guardians, lost-key recovery, closing an account.
 - Freezes and the living allowance.
 - Changing the fee table, the 90-day notice, the fee reserve.
 - Invoices, taxes, currency exchange, open servers.
 - AI tools. The audit and the log scanner are fixed programs. With `-json` they write reports that an AI tool can read later.
-- Encryption of the connection and a limit on requests per customer.
+- Encryption of the connection between people and a server, and a limit on requests per customer.
 
 ## Where it differs from the book
 
 1. **The log keeps every signed order,** not only the entries. This lets an auditor prove that each debit was signed. It costs space: about 630 bytes per payment instead of 512.
 2. **All daily fees go to one fee account.** The book gives each account its own fee sub-account.
 3. **A correction has no fee.** Otherwise a full refund could fail because of the fee.
-4. **Own log instead of TigerBeetle.** The core, its files and its index are about 2,000 lines, so one person can read them.
-5. **Witnesses keep their own copy of the checkpoints** and raise an alarm if history changes. They do not sign yet, so the "five of seven" rule is missing.
+4. **Own log instead of TigerBeetle.** The core, its files and its index are about 4,000 lines, so one person can read them.
+5. **All servers have the operator key,** because each one signs the same checkpoints. In real use this key belongs in special hardware.
+6. **Witnesses keep their own copy of the checkpoints** and raise an alarm if history changes. They do not sign yet, so the "five of seven" rule is missing.
 
 ## Measured speed
 
@@ -86,20 +110,33 @@ An older server without built-in hashing (Intel Xeon 2.8 GHz) reached about 145,
 
 A snapshot of one million accounts stops payments for about 17 milliseconds.
 
-Checking signatures is the slowest part, not the ledger. It can be spread over many servers. Energy was not measured, because a virtual server cannot see its own power use. Copies to other servers will make each payment slower.
+Checking signatures is the slowest part, not the ledger. It can be spread over many servers. Energy was not measured, because a virtual server cannot see its own power use.
+
+Five servers, measured with version 0.3 and `corebank bench -copies 5`. All five ran on the same small virtual server and shared its four cores and its disk, so five real servers should be faster. One server alone reached about 46,000 payments per second on that day.
+
+| Test | No distance | 20 milliseconds to the other servers and back |
+| --- | --- | --- |
+| Payments per second, 2,000 waiting at the same time | 30,000 to 31,000 | 21,000 |
+| Payments per second, 8,000 waiting at the same time | not measured | 31,000 |
+| Time for one payment when nothing else happens | 0.5 to 0.6 milliseconds | 22 milliseconds |
+| The leader crashes: time until the next payment | 1.2 to 1.3 seconds | 1.3 to 1.6 seconds |
+
+The distance was simulated by waiting. We have not tested with servers in different cities.
 
 ## Tests
 
-`go test ./...` runs all of them in about fifteen seconds.
+`go test ./...` runs all of them in about a minute.
 
 - 150,000 random steps, compared with a second, simple ledger after each step.
 - The program is killed 25 times while payments run. Every payment with a receipt must still be there.
+- Five servers for 25 seconds while messages get lost, come late or twice, servers are cut off, and one, two or all five lose their power at the same moment. Whatever was not saved to disk is really thrown away. Every receipt must hold, nobody may read an old balance, and at the end all ledgers must be the same, byte for byte.
+- A server gives only one vote, also after a crash. A leader with a wrong clock or a wrong result is refused. A stranger without a key cannot connect.
 - Two days of payments and holds with small files, clean stops, crashes, and lost or damaged snapshots and indexes. Every order is sent again at the end and must get its first receipt.
 - The log is cut at every byte, and every byte is changed.
 - The disk fails during a write.
 - A dishonest operator changes a payment, leaves one out, creates secret money, or takes a fee that is too high. The audit must notice each one. A payment that was left out shows only with a receipt or a witness.
 
-Not tested: a real power cut, many days of running, and Windows or macOS. The programs for those systems were built but not started.
+The tests run on Linux, Windows and macOS. Not tested: a real power cut, many days of running, and servers far apart.
 
 ## Known limits
 
@@ -107,6 +144,7 @@ Not tested: a real power cut, many days of running, and Windows or macOS. The pr
 - The audit program still keeps every transaction number in memory, so it needs a large computer for a long history.
 - The fee program reads the whole ledger for each day.
 - If the last batch on the disk is damaged before a checkpoint covers it, it looks like a crash. It is set aside in a file and the server warns. Checkpoints come every 10 seconds.
+- If the leader changes between the two fee servers, the first one must run again.
 - `init` puts all six keys in one folder. In real use they belong to different people.
 
 ## A full system by hand
@@ -142,7 +180,8 @@ corebank scan-logs -dir bank/logs
 | `internal/ledger` | Ring 0: the rules and the balances |
 | `internal/store` | The ledger files |
 | `internal/index` | The number index on disk |
-| `internal/node` | One shard: decide, save, answer, checkpoint, snapshot |
+| `internal/node` | One copy of a shard: decide, save, answer, checkpoint, snapshot. `copies.go` lets the servers agree |
+| `internal/copies` | The connection between the servers, and their folders |
 | `internal/audit` | The audit program; it does not use the ledger code |
 | `internal/fees` | The fee calculation |
 | `internal/logs` | The four logs and the scanner |
