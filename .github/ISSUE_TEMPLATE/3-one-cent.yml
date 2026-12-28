@@ -1,0 +1,28 @@
+name: I lost or created one cent
+description: For the open challenge. See CHALLENGE.md for the rules.
+labels: [one cent]
+body:
+  - type: markdown
+    attributes:
+      value: "If a stranger could use this against a running system, please [report it in private](https://github.com/sksSourav/core-banking/security/advisories/new) first. You still get the credit."
+  - type: dropdown
+    id: rule
+    attributes:
+      label: Which promise did you break?
+      options:
+        - A payment with a receipt is gone
+        - One order was paid twice
+        - Money came from nothing or disappeared
+        - Money moved without the owner's signature
+        - The audit says YES about a false ledger
+    validations: { required: true }
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we repeat it?
+      description: Commands, a test or a small program. The commit you used, too.
+    validations: { required: true }
+  - type: input
+    id: name
+    attributes:
+      label: The name we should print in the README

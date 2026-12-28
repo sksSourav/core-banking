@@ -1,0 +1,19 @@
+name: I have an idea
+description: Something new, or something that could be better.
+labels: [idea]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Which problem does it solve?
+    validations: { required: true }
+  - type: textarea
+    id: idea
+    attributes:
+      label: What do you suggest?
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Your help
+      options:
+        - label: I would like to build it myself
