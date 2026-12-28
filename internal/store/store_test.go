@@ -4,7 +4,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	. "corebank/internal/format"
 )
@@ -17,7 +20,7 @@ func write(t *testing.T, path string, batches int) {
 	for i := range batches {
 		l.Add(RecOrder, []byte{byte(i), 1, 2, 3})
 		l.Add(RecEnded, []byte{byte(i)})
-		if err := l.Commit(int64(i)); err != nil {
+		if err := l.Commit(int64(i), nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -101,11 +104,11 @@ func TestDiskFailureStopsTheLog(t *testing.T) {
 		good := l.f
 		l.f = badDisk{good, failSync}
 		l.Add(RecOrder, []byte("x"))
-		if l.Commit(9) == nil {
+		if l.Commit(9, nil) == nil {
 			t.Fatal("a failed write was confirmed")
 		}
 		l.f = good // even if the disk works again
-		if l.Commit(9) == nil {
+		if l.Commit(9, nil) == nil {
 			t.Fatal("the log went on after a disk error")
 		}
 		l.Close()
@@ -137,7 +140,7 @@ func TestManyFiles(t *testing.T) {
 			t.Fatal("an entry was readable before it was saved")
 		}
 		locs, marks = append(locs, previous), append(marks, l.Head())
-		if err := l.Commit(int64(i)); err != nil {
+		if err := l.Commit(int64(i), nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -188,4 +191,125 @@ func TestManyFiles(t *testing.T) {
 	if _, _, err := count(path); !errors.As(err, &d) {
 		t.Error("a missing file was accepted:", err)
 	}
+}
+
+type slowClose struct{ File }
+
+func (f slowClose) Close() error {
+	err := f.File.Close()
+	time.Sleep(time.Millisecond)
+	return err
+}
+
+// Entries can be read at every moment, also while a full file is replaced.
+func TestReadWhileSealing(t *testing.T) {
+	l, _, err := Open(filepath.Join(t.TempDir(), "ledger"), 1, Cursor{}, func(*Batch) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	l.Limit = 1200 // three batches fill a file
+	l.Use(func(f File) File { return slowClose{f} })
+	var newest atomic.Int64
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				if loc := newest.Load(); loc > 0 {
+					if _, _, _, err := l.Entry(loc); err != nil {
+						t.Error(err)
+						return
+					}
+				}
+			}
+		}()
+	}
+	var e [EntrySize]byte
+	(&Entry{Position: 1}).Encode(&e)
+	for i := range 300 {
+		loc := l.AddEntry(&e, 0)
+		if err := l.Commit(int64(i), nil); err != nil {
+			t.Fatal(err)
+		}
+		newest.Store(loc)
+	}
+	close(done)
+	wg.Wait()
+}
+
+// A copy takes over batches from another log, finds where the two differ, and
+// removes its own end.
+func TestAppendAndCut(t *testing.T) {
+	open := func(dir string) *Log {
+		l, _, err := Open(dir, 1, Cursor{}, func(*Batch) error { return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		l.Limit = 400
+		return l
+	}
+	dir := t.TempDir()
+	a, b := open(filepath.Join(dir, "a")), open(filepath.Join(dir, "b"))
+	add := func(l *Log, now int64, text string) Cursor {
+		l.Add(9, []byte(text))
+		if err := l.Commit(now, nil); err != nil {
+			t.Fatal(err)
+		}
+		return l.Head()
+	}
+	var ends []Cursor
+	for i := range 20 {
+		ends = append(ends, add(a, int64(i), "the same everywhere"))
+	}
+	for at := (Cursor{}); at != a.Head(); {
+		data, to, err := a.Batches(at, 500)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := b.Append(data, func(*Batch) error { return nil }); err != nil || b.Head() != to {
+			t.Fatal(err, b.Head(), to)
+		}
+		at = to
+	}
+	fork := b.Head()
+	add(a, 30, "one")
+	other := add(b, 30, "two")
+	for i := range 9 {
+		add(b, int64(40+i), "more of two")
+	}
+	for _, c := range ends {
+		if !b.Has(c) {
+			t.Error("a common batch was not found")
+		}
+	}
+	x := ends[3]
+	x.Hash[0] ^= 1
+	if a.Has(other) || b.Has(a.Head()) || a.Has(x) || a.Has(Cursor{Offset: 7}) || !a.Has(Cursor{}) {
+		t.Error("different histories were taken for the same")
+	}
+	if err := b.Cut(fork); err != nil {
+		t.Fatal(err)
+	}
+	b = open(filepath.Join(dir, "b"))
+	if b.Head() != fork {
+		t.Fatal("cut at the wrong place", b.Head(), fork)
+	}
+	data, _, err := a.Batches(fork, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data[70] ^= 1
+	if b.Append(data, func(*Batch) error { return nil }) == nil {
+		t.Error("a damaged batch was saved")
+	}
+	b.Close()
+	a.Close()
 }

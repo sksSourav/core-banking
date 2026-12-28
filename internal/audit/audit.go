@@ -7,6 +7,7 @@ package audit
 import (
 	"cmp"
 	"crypto/ed25519"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -117,6 +118,8 @@ type auditor struct {
 	want     []Entry // entries the last order must have caused
 	ended    *Ended  // and the end of a hold, if it closed one
 	record   int64
+	term     uint64 // of the last server that began to lead
+	seal     uint64 // number of the last checkpoint that the log asked for
 
 	sigs chan sigJob
 	wg   sync.WaitGroup
@@ -247,6 +250,18 @@ func (a *auditor) read(b *store.Batch) error {
 			a.entry(r)
 		case store.RecEnded:
 			a.end(r.Data)
+		case store.RecLeader:
+			if len(r.Data) != 12 || binary.BigEndian.Uint64(r.Data) <= a.term {
+				a.fail(1, "a server began to lead without a new term")
+				continue
+			}
+			a.term = binary.BigEndian.Uint64(r.Data)
+		case store.RecSeal:
+			if len(r.Data) != 8 || binary.BigEndian.Uint64(r.Data) <= a.seal {
+				a.fail(1, "a checkpoint with a wrong number")
+				continue
+			}
+			a.seal = binary.BigEndian.Uint64(r.Data)
 		default:
 			a.fail(1, "unknown record")
 		}

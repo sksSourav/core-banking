@@ -25,11 +25,11 @@ var Codes = map[string]string{
 	"O1006": "disk is 80% full",                  // not in 0.1
 	"O1009": "other operating system warning or error",
 
-	"D2001": "a copy is behind", // not in 0.1
+	"D2001": "a copy is behind",
 	"D2002": "a hash does not match; the server does not start",
 	"D2003": "debits and credits are not equal", // not in 0.1: the audit reports it
-	"D2004": "a new server leads the shard",     // not in 0.1
-	"D2005": "a hold is older than its limit",   // not in 0.1: holds end by themselves
+	"D2004": "a new server leads the shard",
+	"D2005": "a hold is older than its limit", // not in 0.1: holds end by themselves
 	"D2006": "a checkpoint was signed",
 	"D2007": "database opened",
 	"D2008": "database closed",
@@ -41,6 +41,11 @@ var Codes = map[string]string{
 	"D2014": "a snapshot could not be used; more of the ledger was read instead",
 	"D2015": "a snapshot or an index file could not be written",
 	"D2016": "a snapshot was written",
+	"D2017": "the leader cannot reach enough copies and stops leading",
+	"D2018": "batches that were never confirmed were removed from this copy",
+	"D2019": "the clock of another server is wrong, or ours is; it cannot lead this copy",
+	"D2020": "the leader's batch gives a different result here; this copy stops",
+	"D2021": "a copy has a different history and is left out",
 
 	"A3001": "a request was refused",
 	"A3002": "answers are slow", // not in 0.1

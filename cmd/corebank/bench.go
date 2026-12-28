@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 	"corebank/internal/api"
 	"corebank/internal/audit"
 	"corebank/internal/client"
+	"corebank/internal/copies"
 	. "corebank/internal/format"
 	"corebank/internal/ledger"
 	"corebank/internal/node"
@@ -42,6 +44,8 @@ func cmdBench(args []string) error {
 	n := f.Int("n", 200_000, "payments per test")
 	accounts := f.Int("accounts", 10_000, "accounts")
 	parallel := f.Int("parallel", 2000, "payments waiting at the same time")
+	servers := f.Int("copies", 1, "measure this many servers instead, all on this computer")
+	delay := f.Duration("delay", 0, "with -copies: pretend that a question to another server and its answer take this long")
 	where := f.String("dir", "", "folder on the disk to test (default: temporary folder)")
 	if err := parse(f, args); err != nil {
 		return err
@@ -60,7 +64,16 @@ func cmdBench(args []string) error {
 	if b.g, err = node.Init(b.dir, "TEST", node.DefaultFees(), 1_000_000_000*Micros, time.Now().UnixMilli()); err != nil {
 		return err
 	}
-	if err := b.fill(*accounts); err != nil {
+	if *servers > 1 {
+		return b.copies(*servers, *n, *accounts, *parallel, *delay)
+	}
+	nd, err := node.Open(b.dir, node.Options{})
+	if err != nil {
+		return err
+	}
+	err = b.fill(nd, *accounts)
+	nd.Close()
+	if err != nil {
 		return err
 	}
 	pays := b.payments(*n, false)
@@ -88,8 +101,7 @@ func cmdBench(args []string) error {
 	row("Signature checks, 1 core", checks, time.Since(t))
 
 	// 4. The complete server without the network.
-	nd, err := node.Open(b.dir, node.Options{})
-	if err != nil {
+	if nd, err = node.Open(b.dir, node.Options{}); err != nil {
 		return err
 	}
 	cpu0 := cpuTime()
@@ -116,7 +128,8 @@ func cmdBench(args []string) error {
 	if err != nil {
 		return err
 	}
-	srv := &http.Server{Handler: (&api.Server{N: nd}).Handler()}
+	people, _ := (&api.Server{N: func() *node.Node { return nd }}).Handlers()
+	srv := &http.Server{Handler: people}
 	go srv.Serve(ln)
 	c, err := client.Dial("http://" + ln.Addr().String())
 	if err != nil {
@@ -164,13 +177,119 @@ func cmdBench(args []string) error {
 	return nil
 }
 
-// fill opens accounts and gives them money.
-func (b *bench) fill(n int) error {
-	nd, err := node.Open(b.dir, node.Options{})
+// startCopies makes a group of servers on this computer and starts them all.
+func startCopies(dir string, g *Genesis, n int, opt node.Options) ([]*copies.Host, error) {
+	addrs, err := freePorts(n)
+	if err != nil {
+		return nil, err
+	}
+	if err := copies.Create(dir, g, addrs); err != nil {
+		return nil, err
+	}
+	return openCopies(dir, 0, n, opt)
+}
+
+func freePorts(n int) (addrs []string, err error) {
+	for range n {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return nil, err
+		}
+		defer ln.Close()
+		addrs = append(addrs, ln.Addr().String())
+	}
+	return addrs, nil
+}
+
+// openCopies starts n servers, beginning after the first skip ones.
+func openCopies(dir string, skip, n int, opt node.Options) (hosts []*copies.Host, err error) {
+	for i := range n {
+		h, err := copies.Open(copies.Folder(dir, skip+i+1), opt)
+		if err == nil {
+			hosts = append(hosts, h)
+			err = h.Serve(http.NotFoundHandler())
+		}
+		if err != nil {
+			for _, h := range hosts {
+				h.Close()
+			}
+			return nil, err
+		}
+	}
+	return hosts, nil
+}
+
+// leaderOf waits until one of the servers leads.
+func leaderOf(hosts []*copies.Host) (int, *node.Node, error) {
+	for end := time.Now().Add(20 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		for i, h := range hosts {
+			if h != nil && h.Node().Status().Leading {
+				return i + 1, h.Node(), nil
+			}
+		}
+	}
+	return 0, nil, errors.New("no server leads")
+}
+
+// copies measures a group. All servers share one computer and one disk, so real
+// servers are faster; the delay stands for the distance between them.
+func (b *bench) copies(servers, n, accounts, parallel int, delay time.Duration) error {
+	fmt.Printf("%d servers on this one computer, encrypted connections, %v extra for each question and answer\n\n", servers, delay)
+	hosts, err := startCopies(b.dir, b.g, servers, node.Options{Group: &node.Group{Delay: delay}})
 	if err != nil {
 		return err
 	}
-	defer nd.Close()
+	defer func() {
+		for _, h := range hosts {
+			h.Close()
+		}
+	}()
+	id, nd, err := leaderOf(hosts)
+	if err != nil {
+		return err
+	}
+	if err := b.fill(nd, accounts); err != nil {
+		return err
+	}
+	pays := b.payments(n, false)
+	cpu0 := cpuTime()
+	d, lat, err := b.run(n, parallel, func(i int) error { _, err := nd.Submit(context.Background(), &pays[i]); return err })
+	if err != nil {
+		return err
+	}
+	cpu := cpuTime() - cpu0
+	row(fmt.Sprintf("Payments saved by at least %d servers", servers/2+1), n, d)
+	fmt.Printf("%-52s %12s typical, %s for the slowest 1%%\n", "   waiting time", percentile(lat, .5).Round(100*time.Microsecond), percentile(lat, .99).Round(100*time.Microsecond))
+	if cpu > 0 {
+		fmt.Printf("%-52s %12.0f microseconds\n", "   processor time per payment, all servers together", float64(cpu.Microseconds())/float64(n))
+	}
+	one := b.payments(200, false)
+	_, lat, err = b.run(len(one), 1, func(i int) error { _, err := nd.Submit(context.Background(), &one[i]); return err })
+	if err != nil {
+		return err
+	}
+	fmt.Printf("%-52s %12s typical\n", "   waiting time of one payment on idle servers", percentile(lat, .5).Round(10*time.Microsecond))
+	for id < len(hosts) && hosts[id-1].Node() != nd {
+		id++
+	}
+	next := b.payments(1, false)[0]
+	hosts[id-1].Kill()
+	t := time.Now()
+	for i := 0; ; i++ {
+		if _, err = hosts[i%servers].Node().Submit(context.Background(), &next); err == nil {
+			break
+		}
+		if time.Since(t) > 20*time.Second {
+			return err
+		}
+		time.Sleep(time.Millisecond)
+	}
+	fmt.Printf("%-52s %12s\n", "The leader crashes: time until the next payment", time.Since(t).Round(time.Millisecond))
+	return nil
+}
+
+// fill opens accounts and gives them money.
+func (b *bench) fill(nd *node.Node, n int) error {
 	i1, err := node.LoadKey(node.KeyPath(b.dir, "issuer1"))
 	if err != nil {
 		return err
@@ -258,7 +377,7 @@ func (b *bench) core(name string, pays []SignedOrder, disk bool) error {
 		}
 		node.Record(c, l, &pays[i], es)
 		if i%8192 == 8191 || i == len(pays)-1 {
-			if err := l.Commit(now); err != nil {
+			if err := l.Commit(now, nil); err != nil {
 				return err
 			}
 		}

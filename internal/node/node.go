@@ -1,5 +1,5 @@
-// Package node runs one shard: one goroutine decides, in order, and one disk
-// write confirms many orders at once.
+// Package node runs one copy of a shard: one goroutine decides, in order, and one
+// disk write confirms many orders at once. copies.go keeps several servers equal.
 package node
 
 import (
@@ -7,9 +7,11 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -45,6 +47,7 @@ type Options struct {
 	SegmentSize     int64 // size at which a ledger file is sealed
 	Full            bool  // read the whole ledger again instead of starting from a snapshot
 	WrapFile        func(store.File) store.File
+	Group           *Group // the other copies; nil means that this is the only one
 	Log             *logs.Writer
 }
 
@@ -74,13 +77,24 @@ type Node struct {
 	mu   sync.RWMutex
 	keys map[AccountNo]Hash
 
-	jobs    chan *job
-	quit    chan struct{}
-	done    chan struct{}
-	stopped sync.Once
+	jobs     chan *job
+	quit     chan struct{}
+	done     chan struct{}
+	stopped  sync.Once
+	ticker   *time.Ticker
+	deciding bool
+	killed   bool
+	fatal    error         // why the deciding goroutine ended
+	cut      *store.Cursor // remove everything after this place
+
+	copies
+	senders sync.WaitGroup
 
 	sealed   atomic.Pointer[Sealed]
 	sealing  chan struct{} // holds one token while no checkpoint is being made
+	seals    uint64        // number of the last checkpoint that the ledger asks for
+	sealedAt uint64        // the batch that asks for it
+	unsealed []unsealed    // checkpoints that wait until their batch is confirmed
 	cpFile   *os.File
 	cpFailed atomic.Bool
 	lastSeal time.Time
@@ -142,20 +156,88 @@ func Init(dir, currency string, fees FeeTable, yearlyLimit int64, now int64) (*G
 	if err := g.Check(); err != nil {
 		return nil, err
 	}
+	return g, begin(dir, g)
+}
+
+// begin writes the first batch. It is the same on every copy.
+func begin(dir string, g *Genesis) error {
 	b, err := json.Marshal(g)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	l, _, err := store.Open(LogPath(dir), Shard, store.Cursor{}, func(*store.Batch) error { return errors.New("not empty") })
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer l.Close()
 	l.Add(store.RecGenesis, b)
-	if err := l.Commit(now); err != nil {
-		return nil, err
+	if err := l.Commit(g.CreatedUTCms, nil); err != nil {
+		return err
 	}
-	return g, store.SyncDir(dir)
+	return store.SyncDir(dir)
+}
+
+// InitCopy makes the data folder of one server of a group.
+func InitCopy(dir string, g *Genesis, operator, server ed25519.PrivateKey) error {
+	if _, err := os.Stat(LogPath(dir)); err == nil {
+		return errors.New("there is already a system in " + dir)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "keys"), 0o700); err != nil {
+		return err
+	}
+	if err := SaveKey(KeyPath(dir, "operator"), operator); err != nil {
+		return err
+	}
+	if err := SaveKey(KeyPath(dir, "server"), server); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(g, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(genesisPath(dir), append(b, '\n'), 0o600); err != nil {
+		return err
+	}
+	if err := writeBallot(dir, ballot{}); err != nil {
+		return err
+	}
+	return begin(dir, g)
+}
+
+// Rebuild moves a damaged copy aside and begins an empty one. The other servers
+// then send it everything. It does not vote until it caught up.
+func Rebuild(dir string, now int64) (aside string, err error) {
+	raw, err := os.ReadFile(genesisPath(dir))
+	if err != nil {
+		return "", errors.New("only a server of a group can be rebuilt: " + err.Error())
+	}
+	var g Genesis
+	if err := json.Unmarshal(raw, &g); err != nil {
+		return "", err
+	}
+	lock, err := store.Lock(filepath.Join(dir, "lock"))
+	if err != nil {
+		return "", err
+	}
+	defer lock.Close()
+	b, err := readBallot(dir)
+	if err != nil {
+		b = ballot{}
+	}
+	b.Joining = true
+	if err := writeBallot(dir, b); err != nil {
+		return "", err
+	}
+	aside = filepath.Join(dir, fmt.Sprintf("old-%d", now))
+	if err := os.Mkdir(aside, 0o700); err != nil {
+		return "", err
+	}
+	for _, p := range []string{indexDir(dir), snapshotDir(dir), CheckpointPath(dir), LogPath(dir)} {
+		if err := os.Rename(p, filepath.Join(aside, filepath.Base(p))); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+	}
+	return aside, begin(dir, &g)
 }
 
 // Open loads the newest snapshot, carries out everything after it again, checks
@@ -184,9 +266,19 @@ func Open(dir string, opt Options) (*Node, error) {
 	if opt.SegmentSize == 0 {
 		opt.SegmentSize = store.SegmentSize
 	}
+	if opt.Group == nil {
+		opt.Group = &Group{Self: 1, Size: 1}
+	} else {
+		g := *opt.Group
+		opt.Group = &g
+	}
+	if opt.Group.Quiet == 0 {
+		opt.Group.Quiet = time.Second
+	}
 	n := &Node{opt: opt, dir: dir, key: key, lock: lock, keys: map[AccountNo]Hash{},
 		jobs: make(chan *job, 2*maxBatch), quit: make(chan struct{}), done: make(chan struct{}),
 		sealing: make(chan struct{}, 1), snapping: make(chan struct{}, 1), indexing: make(chan struct{}, 1), indexed: make(chan *chunk, 4)}
+	n.calls, n.acks, n.votes = make(chan call), make(chan ack, 64), make(chan answer, 16)
 	n.sealing <- struct{}{}
 	n.snapping <- struct{}{}
 	n.indexing <- struct{}{}
@@ -207,6 +299,18 @@ func Open(dir string, opt Options) (*Node, error) {
 		lock.Close()
 		return nil, err
 	}
+	n.ticker = time.NewTicker(min(200*time.Millisecond, opt.Group.Quiet/10))
+	n.heard = time.Now() // perhaps we promised our silence to a leader just before the restart
+	n.wait(n.quiet())
+	n.publish()
+	if opt.Group.Size == 1 {
+		if n.ask(asking); n.fatal != nil {
+			n.ticker.Stop()
+			go n.run()
+			n.end(true)
+			return nil, n.fatal
+		}
+	}
 	go n.run()
 	return n, nil
 }
@@ -215,6 +319,14 @@ func (n *Node) start() error {
 	cps, err := n.openCheckpoints()
 	if err != nil {
 		return err
+	}
+	if n.opt.Group.Size > 1 {
+		if n.ballot, err = readBallot(n.dir); err != nil {
+			return err
+		}
+	}
+	if len(cps) > 0 {
+		n.sealed.Store(&Sealed{Checkpoint: cps[len(cps)-1]})
 	}
 	if n.opt.Full {
 		if err := os.RemoveAll(indexDir(n.dir)); err != nil {
@@ -244,7 +356,22 @@ func (n *Node) start() error {
 		}
 		next++
 	}
+	// What a checkpoint or a snapshot covers was confirmed. With one server,
+	// everything that was saved is confirmed.
+	sure := uint64(math.MaxUint64)
+	if n.opt.Group.Size > 1 {
+		sure = n.snapped.Seq
+		if len(cps) > 0 {
+			sure = max(sure, cps[len(cps)-1].Batch)
+		}
+	}
+	n.known = from
 	l, torn, err := store.Open(LogPath(n.dir), Shard, from, func(b *store.Batch) error {
+		if b.Seq <= sure {
+			n.known = b.End
+		} else {
+			n.tail = append(n.tail, b.End)
+		}
 		if b.Offset >= n.snapped.Offset {
 			n.StartedAt.Batches++
 			if err := n.replay(b, b.Offset >= covered.Offset); err != nil {
@@ -255,6 +382,10 @@ func (n *Node) start() error {
 		}
 		if err := n.indexNow(); err != nil {
 			return err
+		}
+		n.sealNext(false)
+		if len(n.unsealed) > 100 {
+			return errors.New("many checkpoints are missing; use \"corebank rebuild\" to get this copy from the other servers again")
 		}
 		for next < len(cps) && cps[next].Batch == b.Seq {
 			if cps[next].BatchHash != b.Hash {
@@ -289,26 +420,18 @@ func (n *Node) start() error {
 		l.Use(n.opt.WrapFile)
 	}
 	n.now = max(n.now, l.Head().UTCms)
-	n.core.Each(func(a *ledger.Account) {
-		if a.Key != (Hash{}) {
-			n.keys[a.No] = a.Key
+	n.Term = max(n.Term, n.lastTerm)
+	n.sealing <- <-n.sealing
+	if last := n.sealed.Load(); last != nil && last.Batch == l.Head().Seq {
+		tree := NewTree(n.core.Leaves())
+		if tree.Root() != last.Root {
+			return errors.New("the accounts do not match the last checkpoint")
 		}
-	})
-	seq := l.Head().Seq
-	if len(cps) > 0 {
-		last := cps[len(cps)-1]
-		s := &Sealed{Checkpoint: last}
-		if last.Batch == seq {
-			s.Tree = NewTree(n.core.Leaves())
-			if s.Tree.Root() != last.Root {
-				return errors.New("the accounts do not match the last checkpoint")
-			}
-		}
-		n.sealed.Store(s)
+		n.sealed.Store(&Sealed{Checkpoint: last.Checkpoint, Tree: tree})
 	}
-	n.opt.Log.Write(logs.Info, "D2007", "", map[string]any{"batches": seq, "entries": n.core.Entries()})
-	n.seal(true)
+	n.opt.Log.Write(logs.Info, "D2007", "", map[string]any{"batches": l.Head().Seq, "entries": n.core.Entries()})
 	n.lastSnap = time.Now()
+	n.lastSeal = n.lastSnap
 	return nil
 }
 
@@ -353,6 +476,9 @@ func (n *Node) replay(b *store.Batch, keep bool) error {
 			if e, ok := n.core.Ended(); ok {
 				ended = &e
 			}
+			if s.Op == OpOpen {
+				n.setKey(s.PublicKey)
+			}
 		case store.RecEntry:
 			previous, raw, err := r.Entry()
 			if err != nil || at >= len(expect) || !bytes.Equal(raw, expect[at][:]) || previous != n.core.Previous(at) {
@@ -384,6 +510,16 @@ func (n *Node) replay(b *store.Batch, keep bool) error {
 				n.core.PlacedEnd(r.Loc)
 				n.finished(x.Txn, keep)
 			}
+		case store.RecLeader:
+			if i != 0 || len(r.Data) != 12 || binary.BigEndian.Uint64(r.Data) <= n.lastTerm {
+				return bad("a leader without a new term")
+			}
+			n.lastTerm, n.lastFrom = binary.BigEndian.Uint64(r.Data), b.Seq
+		case store.RecSeal:
+			if i != len(b.Records)-1 || len(r.Data) != 8 || binary.BigEndian.Uint64(r.Data) <= n.seals {
+				return bad("a checkpoint with a wrong number")
+			}
+			n.seals, n.sealedAt = binary.BigEndian.Uint64(r.Data), b.Seq
 		default:
 			return bad("unknown record")
 		}
@@ -393,62 +529,101 @@ func (n *Node) replay(b *store.Batch, keep bool) error {
 	}
 	n.now = b.UTCms
 	n.batchEnd(b.End)
+	if n.sealedAt == b.Seq {
+		n.wantSeal(b.End)
+	}
 	return nil
+}
+
+// setKey notes the key of the account that was just opened.
+func (n *Node) setKey(k Hash) {
+	n.mu.Lock()
+	n.keys[n.core.Newest()] = k
+	n.mu.Unlock()
 }
 
 // --- The deciding goroutine ---
 
 func (n *Node) run() {
 	defer close(n.done)
-	tick := time.NewTicker(200 * time.Millisecond)
-	defer tick.Stop()
-	batch := make([]*job, 0, maxBatch)
-	for {
-		batch = batch[:0]
+	defer n.ticker.Stop()
+	for n.fatal == nil {
 		select {
-		case j := <-n.jobs:
-			batch = append(batch, j)
-		case <-tick.C:
 		case <-n.quit:
-			for { // orders already accepted still get their answer
-				select {
-				case j := <-n.jobs:
-					batch = append(batch, j)
-					continue
-				default:
-				}
-				break
-			}
-			if len(batch) > 0 {
-				n.decide(batch)
-			}
+			n.finish()
 			return
+		default:
+			n.step(n.jobs, n.quit)
 		}
-	fill:
-		for len(batch) < maxBatch {
-			select {
-			case j := <-n.jobs:
-				batch = append(batch, j)
-			default:
-				break fill
-			}
-		}
-		if !n.decide(batch) {
-			n.refuseAll()
-			return
-		}
-		if time.Since(n.lastSeal) >= n.opt.CheckpointEvery {
-			n.seal(false)
-		}
-		if time.Since(n.lastSnap) >= n.opt.SnapshotEvery {
-			n.snapshot(false)
-		}
-		n.keepIndex()
+	}
+	n.endLead()
+	n.publish()
+}
+
+// step handles one event. While a batch waits for the other servers, step runs
+// without new jobs.
+func (n *Node) step(jobs chan *job, quit chan struct{}) {
+	select {
+	case j := <-jobs:
+		n.work(j)
+	case c := <-n.calls:
+		c.reply <- n.receive(c.m)
+	case a := <-n.acks:
+		n.acked(a)
+	case a := <-n.votes:
+		n.voted(a)
+	case <-n.ticker.C:
+		n.tick()
+	case <-quit:
 	}
 }
 
-// decide applies a batch in memory, writes it once, and only then answers.
-func (n *Node) decide(batch []*job) bool {
+// work decides a job together with all others that wait.
+func (n *Node) work(first *job) {
+	batch := append(make([]*job, 0, 64), first)
+	for len(batch) < maxBatch {
+		select {
+		case j := <-n.jobs:
+			batch = append(batch, j)
+			continue
+		default:
+		}
+		break
+	}
+	n.decide(batch, false)
+}
+
+// finish answers the orders that were already accepted and ends cleanly.
+func (n *Node) finish() {
+	select {
+	case j := <-n.jobs:
+		n.work(j)
+	default:
+	}
+	if n.lead == nil || n.killed || n.fatal != nil {
+		n.endLead()
+		return
+	}
+	n.decide(nil, true)
+	if n.lead != nil && n.fatal == nil {
+		n.goodbye()
+	}
+	n.endLead()
+}
+
+// decide applies a batch in memory, has it saved, and only then answers.
+func (n *Node) decide(batch []*job, seal bool) bool {
+	n.deciding = true
+	defer func() { n.deciding = false }()
+	refuse := func(err error) bool {
+		for _, j := range batch {
+			j.reply <- outcome{err: err}
+		}
+		return false
+	}
+	if n.lead == nil || !n.lead.settled && len(batch) > 0 || !n.inTouch() {
+		return refuse(ErrNoLeader)
+	}
 	n.now = max(n.now, n.opt.Clock())
 	for {
 		id, ok := n.core.NextExpired(n.now)
@@ -481,30 +656,41 @@ func (n *Node) decide(batch []*job) bool {
 			j.out.held = h.UTCms
 		}
 		if err == nil && j.order.Op == OpOpen {
-			n.mu.Lock()
-			n.keys[n.core.Newest()] = j.order.PublicKey
-			n.mu.Unlock()
+			n.setKey(j.order.PublicKey)
 		}
 	}
+	if news := n.log.Pending() > 0 || n.log.Head().Seq > n.sealedAt; news && (seal || time.Since(n.lastSeal) >= n.opt.CheckpointEvery) {
+		n.seals++
+		n.sealedAt = n.log.Head().Seq + 1
+		n.log.Add(store.RecSeal, binary.BigEndian.AppendUint64(nil, n.seals))
+	}
 	start := time.Now()
-	if err := n.log.Commit(n.now); err != nil {
-		n.opt.Log.Write(logs.Critical, "D2010", "", nil)
-		for _, j := range batch {
-			j.reply <- outcome{err: ErrDisk}
-		}
-		return false
+	if err := n.commit(); err != nil {
+		return refuse(err)
 	}
 	if d := time.Since(start); d > time.Second {
 		n.opt.Log.Write(logs.Warning, "D2012", "", map[string]any{"ms": d.Milliseconds()})
 	}
-	n.batchEnd(n.log.Head())
 	for _, j := range batch {
 		if j.view != nil {
 			j.view(n.core)
 		}
 		j.reply <- j.out
 	}
+	n.upkeep()
 	return true
+}
+
+// upkeep does the work between two batches. It touches only what is confirmed.
+func (n *Node) upkeep() {
+	if len(n.tail) > 0 {
+		return
+	}
+	n.sealNext(false)
+	if time.Since(n.lastSnap) >= n.opt.SnapshotEvery {
+		n.snapshot(false)
+	}
+	n.keepIndex()
 }
 
 // Record writes what the core just decided into the open batch. A replay and the
@@ -528,21 +714,12 @@ func RecordEnd(c *ledger.Core, l *store.Log) {
 	}
 }
 
-func (n *Node) refuseAll() {
-	for {
-		select {
-		case j := <-n.jobs:
-			j.reply <- outcome{err: ErrDisk}
-		case <-n.quit:
-			return
-		}
-	}
-}
-
 func (n *Node) send(j *job) outcome {
 	select {
 	case <-n.quit:
 		return outcome{err: ErrStopped}
+	case <-n.done:
+		return outcome{err: n.ended()}
 	default:
 	}
 	select {
@@ -558,14 +735,32 @@ func (n *Node) send(j *job) outcome {
 		case o := <-j.reply:
 			return o
 		default:
-			return outcome{err: ErrStopped}
+			return outcome{err: n.ended()}
 		}
 	}
 }
 
+// ended is the answer to an order after the deciding goroutine has ended.
+func (n *Node) ended() error {
+	switch n.fatal {
+	case nil, ErrReopen:
+		return ErrStopped
+	}
+	return ErrDisk
+}
+
+// Done is closed when the node has ended, by itself or through Close.
+func (n *Node) Done() <-chan struct{} { return n.done }
+
+// Err tells, after Done, why the node ended by itself.
+func (n *Node) Err() error { return n.fatal }
+
 // Submit checks the signatures, lets the core decide, and returns after the
 // result is on disk. Sending the same order again gives the same receipt.
 func (n *Node) Submit(_ context.Context, s *SignedOrder) (*Receipt, error) {
+	if !n.Status().Leading {
+		return nil, n.NoLeader()
+	}
 	var holder Hash
 	if s.Role == RoleHolder && s.Op != OpOpen {
 		var ok bool
@@ -577,6 +772,16 @@ func (n *Node) Submit(_ context.Context, s *SignedOrder) (*Receipt, error) {
 		return nil, ErrSignature
 	}
 	return n.decided(s)
+}
+
+// NoLeader gives the reason to refuse a request while this server does not lead.
+func (n *Node) NoLeader() error {
+	select {
+	case <-n.done:
+		return n.ended()
+	default:
+		return ErrNoLeader
+	}
 }
 
 // decided is Submit after the signature check.
@@ -598,8 +803,7 @@ func (n *Node) again(s *SignedOrder, digest Hash, o outcome) (*Receipt, error) {
 	if !o.known {
 		row, ok, err := n.index.Find(s.Txn)
 		if err != nil {
-			n.opt.Log.Write(logs.Critical, "D2013", s.Txn.String(), nil)
-			return nil, ErrDisk
+			return nil, n.unreadable(s.Txn)
 		}
 		if !ok {
 			return nil, o.err
@@ -621,7 +825,7 @@ func (n *Node) again(s *SignedOrder, digest Hash, o outcome) (*Receipt, error) {
 		if tx.State != Done {
 			e, err := n.log.Ended(tx.Loc)
 			if err != nil {
-				return nil, ErrDisk
+				return nil, n.unreadable(s.Txn)
 			}
 			by = e.By
 		}
@@ -645,12 +849,23 @@ func (n *Node) again(s *SignedOrder, digest Hash, o outcome) (*Receipt, error) {
 	return r, err
 }
 
+// unreadable is the answer when a stored result cannot be read. While the server
+// closes its files that is normal; at any other time the disk is broken.
+func (n *Node) unreadable(id ID) error {
+	select {
+	case <-n.quit:
+		return ErrStopped
+	default:
+		n.opt.Log.Write(logs.Critical, "D2013", id.String(), nil)
+		return ErrDisk
+	}
+}
+
 // receipt reads the result back from the disk and signs it.
 func (n *Node) receipt(s *SignedOrder, digest Hash, tx ledger.Tx, held int64) (*Receipt, error) {
 	r := &Receipt{Txn: s.Txn, Order: digest, State: tx.State.String(), UTCms: held, Account: s.Account}
 	fail := func() (*Receipt, error) {
-		n.opt.Log.Write(logs.Critical, "D2013", s.Txn.String(), nil)
-		return nil, ErrDisk
+		return nil, n.unreadable(s.Txn)
 	}
 	switch tx.State {
 	case Done:
@@ -720,36 +935,37 @@ func (n *Node) Statement(a AccountNo, from int64, limit int) (out []StatementLin
 func (n *Node) Now() int64 { return n.opt.Clock() }
 
 // Close finishes waiting orders, seals a last checkpoint and frees the folder.
-func (n *Node) Close() {
-	n.stopped.Do(func() {
-		close(n.quit)
-		<-n.done
-		if !n.log.Broken() {
-			n.seal(true)
-			n.snapshot(true)
-		}
-		<-n.sealing
-		<-n.snapping
-		<-n.indexing
-		n.index.Close()
-		n.log.Close()
-		n.cpFile.Close()
-		n.opt.Log.Write(logs.Info, "D2008", "", nil)
-		n.lock.Close()
-	})
-}
+func (n *Node) Close() { n.end(false) }
 
 // Kill drops everything at once, like a crash. Only for tests.
-func (n *Node) Kill() {
+func (n *Node) Kill() { n.end(true) }
+
+func (n *Node) end(kill bool) {
 	n.stopped.Do(func() {
+		n.killed = kill
 		close(n.quit)
 		<-n.done
+		n.senders.Wait()
+		clean := !kill && n.fatal == nil
+		if clean && len(n.tail) == 0 {
+			n.sealNext(true)
+			n.snapshot(true)
+		}
+		<-n.snapping // a snapshot may still wait for a checkpoint
 		<-n.sealing
-		<-n.snapping
 		<-n.indexing
 		n.index.Close()
-		n.log.Close()
+		if n.cut != nil {
+			if err := n.log.Cut(*n.cut); err != nil {
+				n.opt.Log.Write(logs.Critical, "D2010", "", nil)
+			}
+		} else {
+			n.log.Close()
+		}
 		n.cpFile.Close()
+		if clean {
+			n.opt.Log.Write(logs.Info, "D2008", "", nil)
+		}
 		n.lock.Close()
 	})
 }

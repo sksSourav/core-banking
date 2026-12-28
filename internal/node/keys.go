@@ -65,4 +65,5 @@ func indexDir(dir string) string       { return filepath.Join(dir, "index") }
 func snapshotDir(dir string) string    { return filepath.Join(dir, "snapshots") }
 func CheckpointPath(dir string) string { return filepath.Join(dir, "checkpoints.jsonl") }
 func KeyPath(dir, name string) string  { return filepath.Join(dir, "keys", name+".key") }
+func genesisPath(dir string) string    { return filepath.Join(dir, "genesis.json") }
 func LogsDir(dir string) string        { return filepath.Join(dir, "logs") }

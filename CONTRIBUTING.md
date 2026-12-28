@@ -8,7 +8,7 @@
 
 1. `gofmt` and `go test ./...` must pass.
 2. A bug fix needs a test that fails without the fix.
-3. The core (`internal/ledger`, `internal/store`, `internal/format`) uses only the Go standard library.
+3. The core (`internal/ledger`, `internal/store`, `internal/format`, `internal/node`, `internal/copies`) uses only the Go standard library.
 4. The core never gets a way to change or delete an entry.
 5. The audit program does not use the ledger code. It must work everything out on its own.
 6. Logs never hold names, account numbers, balances, keys or text typed by a user.

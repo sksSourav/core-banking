@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Core Banking 0.2</title>
+<title>Core Banking 0.3</title>
 <style>
 :root{--bg:#f6f5f1;--card:#fff;--ink:#1c2430;--soft:#5d6675;--line:#dcd9d0;--main:#0b5d53;--on:#fff;--bad:#a3271d;--good:#0b5d53}
 @media(prefers-color-scheme:dark){:root{--bg:#14181d;--card:#1d232b;--ink:#eceff3;--soft:#a2acb9;--line:#343c47;--main:#5cc4b3;--on:#0c1a18;--bad:#ff9d90;--good:#5cc4b3}}
@@ -34,11 +34,12 @@ td.r,th.r{text-align:right;font-variant-numeric:tabular-nums}
 </style>
 </head>
 <body><main>
-<h1>Core Banking 0.2</h1>
+<h1>Core Banking 0.3</h1>
 <p class="soft">Test server. The money here has no value.</p>
 <p class="warn soft">Names and keys stay in this browser. The server sees only account numbers and signatures.</p>
 <section class="facts" aria-label="System">
 <div>Money in existence<b id="money">…</b></div><div>Ledger entries<b id="entries">…</b></div>
+<div>Complete copies<b id="copies">…</b></div>
 <div>Last checkpoint<b id="cp">…</b></div><div>Fingerprint<b id="root" class="num">…</b></div>
 </section>
 <section><h2>Accounts in this browser</h2>
@@ -67,7 +68,8 @@ const say=(t,bad)=>{$("say").textContent=t;$("say").className=bad?"bad":"good"};
 const spaced=n=>n.replace(/(\d{4})(?=\d)/g,"$1 ");
 const nameOf=n=>(accs.find(a=>a.no===n)||{}).name;
 const newID=()=>{const b=crypto.getRandomValues(new Uint8Array(16)),t=BigInt(info.utc_ms+Date.now()-info.at);for(let i=0;i<6;i++)b[i]=Number(t>>BigInt(40-8*i)&255n);b[6]=112|b[6]&15;b[8]=128|b[8]&63;return hex(b)};
-async function call(path,opt){const r=await fetch(path,opt),j=await r.json();if(!r.ok)throw Error("Refused: "+j.message);return j}
+async function call(path,opt){for(let i=0;;i++){const r=await fetch(path,opt),j=await r.json();if(r.ok)return j;
+ if(r.status!==503||i>20)throw Error("Refused: "+j.message);await new Promise(ok=>setTimeout(ok,250))}} // the same order again is paid only once
 function encode(o){const b=new Uint8Array(224),v=new DataView(b.buffer),t=new TextEncoder();
  b.set(t.encode("CBO1"));b[4]=o.op;b[5]=o.role;b[6]=o.safety;b.set(bytes(o.instance),8);b.set(bytes(o.txn),24);
  b.set(t.encode(o.account),40);b.set(t.encode(o.payee),56);b.set(bytes(o.related),72);
@@ -86,6 +88,7 @@ const save=()=>new Promise((ok,no)=>{const t=store.transaction("w","readwrite");
 const load=()=>new Promise((ok,no)=>{const r=store.transaction("w").objectStore("w").get(info.genesis.instance);r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});
 async function refresh(){info={...await call("/v1/info"),at:Date.now()};
  $("money").textContent=money(info.money)+" "+info.genesis.currency;$("entries").textContent=info.entries.toLocaleString("en");
+ $("copies").textContent=info.copies.filter(c=>c.seen&&!c.behind).length+" of "+info.copies.length;
  $("cp").textContent=info.checkpoint?"No. "+info.checkpoint.number:"none yet";$("root").textContent=info.checkpoint?info.checkpoint.root.slice(0,16)+"…":"";
  for(const a of accs)a.b=await read(a,"");draw();if(accs[sel])await statement(accs[sel])}
 function el(tag,text,cls){const e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e}

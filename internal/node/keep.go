@@ -133,7 +133,7 @@ func (n *Node) recall(b *store.Batch) error {
 
 // ready gives the oldest chunk once no number in it can come back as new.
 func (n *Node) ready() *chunk {
-	if len(n.chunks) == 0 || !n.chunks[0].full || n.chunks[0].to.UTCms >= n.now-RememberMs {
+	if len(n.chunks) == 0 || !n.chunks[0].full || n.chunks[0].to.Seq > n.known.Seq || n.chunks[0].to.UTCms >= n.now-RememberMs {
 		return nil
 	}
 	return n.chunks[0]
@@ -194,15 +194,15 @@ func (n *Node) keepIndex() {
 
 // --- Snapshots ---
 
-var snapMagic = []byte("CBS1")
+var snapMagic = []byte("CBS2")
 
 // snapshot copies the state between two batches and writes it in the background.
 func (n *Node) snapshot(wait bool) {
-	n.lastSnap = time.Now()
 	at := n.log.Head()
-	if at == n.snapped {
-		return
+	if at == n.snapped || len(n.unsealed) > 0 {
+		return // every checkpoint up to a snapshot must be on disk before it
 	}
+	n.lastSnap = time.Now()
 	if wait {
 		<-n.snapping
 	} else {
@@ -213,10 +213,15 @@ func (n *Node) snapshot(wait bool) {
 		}
 	}
 	state := n.core.Copy()
+	marks := [4]uint64{n.lastTerm, n.lastFrom, n.seals, n.sealedAt}
 	n.snapped = at
 	work := func() {
 		defer func() { n.snapping <- struct{}{} }()
-		if err := n.writeSnapshot(at, state); err != nil {
+		n.sealing <- <-n.sealing // wait for the last checkpoint
+		if n.cpFailed.Load() {
+			return
+		}
+		if err := n.writeSnapshot(at, marks, state); err != nil {
 			n.opt.Log.Write(logs.Error, "D2015", "", nil)
 			return
 		}
@@ -229,7 +234,7 @@ func (n *Node) snapshot(wait bool) {
 	}
 }
 
-func (n *Node) writeSnapshot(at store.Cursor, state *ledger.Copy) error {
+func (n *Node) writeSnapshot(at store.Cursor, marks [4]uint64, state *ledger.Copy) error {
 	dir := snapshotDir(n.dir)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -245,6 +250,9 @@ func (n *Node) writeSnapshot(at store.Cursor, state *ledger.Copy) error {
 	b = binary.BigEndian.AppendUint64(b, at.Seq)
 	b = binary.BigEndian.AppendUint64(b, uint64(at.UTCms))
 	b = append(b, at.Hash[:]...)
+	for _, m := range marks {
+		b = binary.BigEndian.AppendUint64(b, m)
+	}
 	b = append(b, state.Encode()...)
 	sum := sha256.Sum256(b)
 	b = append(b, ed25519.Sign(n.key, sum[:])...)
@@ -303,7 +311,7 @@ func (n *Node) readSnapshot(path string) error {
 		return err
 	}
 	bad := errors.New("not a whole snapshot")
-	if len(b) < 8+56+64 || string(b[:4]) != string(snapMagic) {
+	if len(b) < 8+88+64 || string(b[:4]) != string(snapMagic) {
 		return bad
 	}
 	body, sig := b[:len(b)-64], b[len(b)-64:]
@@ -313,7 +321,7 @@ func (n *Node) readSnapshot(path string) error {
 		return bad
 	}
 	size := int(binary.BigEndian.Uint32(b[4:]))
-	if len(body) < 8+size+56 {
+	if len(body) < 8+size+88 {
 		return bad
 	}
 	var g Genesis
@@ -323,10 +331,23 @@ func (n *Node) readSnapshot(path string) error {
 	c := body[8+size:]
 	at := store.Cursor{Offset: int64(binary.BigEndian.Uint64(c)), Seq: binary.BigEndian.Uint64(c[8:]),
 		UTCms: int64(binary.BigEndian.Uint64(c[16:])), Hash: Hash(c[24:56])}
-	core, err := ledger.Restore(g, old{n}, c[56:])
+	var marks [4]uint64
+	for i := range marks {
+		marks[i] = binary.BigEndian.Uint64(c[56+8*i:])
+	}
+	if last := n.sealed.Load(); marks[2] > 0 && (last == nil || last.Number < marks[2]) {
+		return errors.New("checkpoints before the snapshot are missing")
+	}
+	core, err := ledger.Restore(g, old{n}, c[88:])
 	if err != nil {
 		return err
 	}
+	n.lastTerm, n.lastFrom, n.seals, n.sealedAt = marks[0], marks[1], marks[2], marks[3]
+	core.Each(func(a *ledger.Account) {
+		if a.Key != (Hash{}) {
+			n.keys[a.No] = a.Key
+		}
+	})
 	n.G, n.core, n.snapped, n.now = g, core, at, at.UTCms
 	return nil
 }

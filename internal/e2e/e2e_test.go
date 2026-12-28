@@ -301,7 +301,7 @@ func TestFeesOverHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer((&api.Server{N: w.n, Log: app}).Handler())
+	srv := httptest.NewServer(people(&api.Server{N: func() *node.Node { return w.n }, Log: app}))
 	defer srv.Close()
 	cl, err := client.Dial(srv.URL)
 	if err != nil {
@@ -357,9 +357,9 @@ func TestFeesOverHTTP(t *testing.T) {
 	}
 	w.n.Close()
 	w.open()
-	srv2 := httptest.NewServer((&api.Server{N: w.n}).Handler())
+	srv2 := httptest.NewServer(people(&api.Server{N: func() *node.Node { return w.n }}))
 	defer srv2.Close()
-	cl.URL = srv2.URL
+	cl.URLs = []string{srv2.URL}
 	lines, _, err := cl.History(b.no, b.key)
 	if err != nil || len(lines) != 9 {
 		t.Error("history", len(lines), err)
@@ -381,7 +381,7 @@ func TestFeesOverHTTP(t *testing.T) {
 
 func TestBadRequests(t *testing.T) {
 	w := start(t)
-	h := (&api.Server{N: w.n}).Handler()
+	h := people(&api.Server{N: func() *node.Node { return w.n }})
 	for _, body := range []string{"", "{", "[]", `{"op":300}`, `{"op":2,"x":1}`, `{"account":"123"}`, `{"txn":"zz"}`, `{"op":2}`, strings.Repeat("a", 1<<16)} {
 		r := httptest.NewRecorder()
 		h.ServeHTTP(r, httptest.NewRequest("POST", "/v1/orders", strings.NewReader(body)))
@@ -444,14 +444,14 @@ func (w *world) forge(change func(seq uint64, s *SignedOrder) (keep bool), extra
 				node.Record(c, l, &s, es)
 			}
 		}
-		return l.Commit(now)
+		return l.Commit(now, nil)
 	})
 	if err != nil {
 		w.t.Fatal(err)
 	}
 	if extra != nil {
 		extra(c, l, now)
-		if err := l.Commit(now); err != nil {
+		if err := l.Commit(now, nil); err != nil {
 			w.t.Fatal(err)
 		}
 	}
@@ -566,6 +566,11 @@ func TestServerRefusesChangedHistory(t *testing.T) {
 	try("history without payments", forged)
 	os.WriteFile(firstFile(w.dir), good, 0o600)
 	w.open()
+}
+
+func people(s *api.Server) http.Handler {
+	outer, _ := s.Handlers()
+	return outer
 }
 
 func firstFile(dir string) string {

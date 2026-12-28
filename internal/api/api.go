@@ -25,9 +25,11 @@ const readWindowMs = 5 * 60 * 1000
 
 // Server answers the requests.
 type Server struct {
-	N       *node.Node
+	N       func() *node.Node
 	Log     *logs.Writer
 	Issuers []ed25519.PrivateKey // only in demonstration mode
+	// Forward passes a request to the server that leads. Nil without other servers.
+	Forward func(w http.ResponseWriter, r *http.Request, leader int, failed func(http.ResponseWriter))
 
 	mu    sync.Mutex
 	desk  map[ID]proposal
@@ -50,6 +52,8 @@ type Info struct {
 	Checkpoint *Checkpoint `json:"checkpoint"`
 	UTCms      int64       `json:"utc_ms"`
 	Demo       bool        `json:"demo"`
+	// Copies are the servers that hold the ledger, as the leader sees them.
+	Copies []node.CopyState `json:"copies"`
 }
 
 // Balance is what a holder sees.
@@ -112,10 +116,12 @@ type FeeAnswer struct {
 }
 
 // Version of the software.
-const Version = "0.2.0-dev"
+const Version = "0.3.0-dev"
 
-// Handler gives all routes.
-func (s *Server) Handler() http.Handler {
+// Handlers gives all routes twice. outer is for people: a server that does not
+// lead passes the request on. inner is for requests that were passed on; it never
+// does that again, so nothing can go around in a circle.
+func (s *Server) Handlers() (outer, inner http.Handler) {
 	s.desk = map[ID]proposal{}
 	m := http.NewServeMux()
 	m.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
@@ -133,17 +139,29 @@ func (s *Server) Handler() http.Handler {
 	if len(s.Issuers) == 2 {
 		m.HandleFunc("POST /demo/grant", s.grant)
 	}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	all := func(w http.ResponseWriter, r *http.Request, pass bool) {
 		defer func() {
-			if p := recover(); p != nil {
+			if p := recover(); p == http.ErrAbortHandler {
+				panic(p) // the connection to the leader broke in the middle of an answer
+			} else if p != nil {
 				s.Log.Write(logs.Critical, "A3012", "", nil)
 				w.WriteHeader(http.StatusInternalServerError)
 			}
 		}()
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Cache-Control", "no-store")
+		if st := s.N().Status(); !st.Leading && r.URL.Path != "/" {
+			if !pass || s.Forward == nil || st.Leader == 0 || st.Leader == st.Self {
+				s.refuse(w, ID{}, s.N().NoLeader())
+				return
+			}
+			s.Forward(w, r, st.Leader, func(w http.ResponseWriter) { s.refuse(w, ID{}, node.ErrUnsure) })
+			return
+		}
 		m.ServeHTTP(w, r)
-	})
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { all(w, r, true) }),
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { all(w, r, false) })
 }
 
 // note logs a refusal, at most 50 a second so that nobody can fill the disk.
@@ -193,7 +211,7 @@ func (s *Server) refuse(w http.ResponseWriter, tx ID, err error) {
 		status, code = http.StatusUnauthorized, "A3003"
 	case node.ErrBusy:
 		status, code = http.StatusServiceUnavailable, "A3005"
-	case node.ErrStopped, node.ErrDisk:
+	case node.ErrStopped, node.ErrDisk, node.ErrNoLeader, node.ErrUnsure:
 		status = http.StatusServiceUnavailable
 	}
 	s.note(code, id, map[string]any{"reason": e.Code})
@@ -212,12 +230,12 @@ func (s *Server) body(w http.ResponseWriter, r *http.Request, limit int64, v any
 }
 
 func (s *Server) info(w http.ResponseWriter, _ *http.Request) {
-	i := Info{Version: Version, Genesis: s.N.G, UTCms: s.N.Now(), Demo: len(s.Issuers) == 2}
-	if err := s.N.View(func(c *ledger.Core) { i.Money, i.Accounts, i.Entries = c.Money(), c.Accounts(), c.Entries() }); err != nil {
+	i := Info{Version: Version, Genesis: s.N().G, UTCms: s.N().Now(), Demo: len(s.Issuers) == 2, Copies: s.N().Status().Copies}
+	if err := s.N().View(func(c *ledger.Core) { i.Money, i.Accounts, i.Entries = c.Money(), c.Accounts(), c.Entries() }); err != nil {
 		s.refuse(w, ID{}, err)
 		return
 	}
-	if c := s.N.Sealed(); c != nil {
+	if c := s.N().Sealed(); c != nil {
 		i.Checkpoint = &c.Checkpoint
 	}
 	send(w, http.StatusOK, i)
@@ -228,7 +246,7 @@ func (s *Server) orders(w http.ResponseWriter, r *http.Request) {
 	if !s.body(w, r, 8<<10, &o) {
 		return
 	}
-	rc, err := s.N.Submit(r.Context(), &o)
+	rc, err := s.N().Submit(r.Context(), &o)
 	if err != nil {
 		s.refuse(w, o.Txn, err)
 		return
@@ -252,7 +270,7 @@ func (s *Server) fees(w http.ResponseWriter, r *http.Request) {
 		if o.Sigs[0] == (Sig{}) {
 			slot = 1
 		}
-		b, k := o.Encode(), s.N.G.FeeServerKeys[slot]
+		b, k := o.Encode(), s.N().G.FeeServerKeys[slot]
 		if o.Op != OpFee || o.Sigs[1-slot] != (Sig{}) || !ed25519.Verify(k[:], b[:], o.Sigs[slot][:]) {
 			s.refuse(w, ID{}, node.ErrSignature)
 			return
@@ -274,7 +292,7 @@ func (s *Server) fees(w http.ResponseWriter, r *http.Request) {
 		delete(s.desk, o.Txn)
 		s.mu.Unlock()
 		o.Sigs[1-slot] = other.order.Sigs[1-slot]
-		if _, err := s.N.Submit(r.Context(), &o); err != nil {
+		if _, err := s.N().Submit(r.Context(), &o); err != nil {
 			var e *ledger.Error
 			if errors.As(err, &e) {
 				s.note("A3001", o.Txn.String(), map[string]any{"reason": e.Code})
@@ -292,7 +310,7 @@ func (s *Server) fees(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) checkpoints(w http.ResponseWriter, r *http.Request) {
 	from, _ := strconv.ParseUint(r.URL.Query().Get("from"), 10, 64)
-	cps, err := s.N.Checkpoints(from, 1000)
+	cps, err := s.N().Checkpoints(from, 1000)
 	if err != nil {
 		s.refuse(w, ID{}, err)
 		return
@@ -311,10 +329,10 @@ func (s *Server) holder(next func(http.ResponseWriter, *http.Request, AccountNo)
 			send(w, http.StatusBadRequest, Failure{"unreadable", "account number, X-Time or X-Signature is missing or wrong"})
 			return
 		}
-		key, ok := s.N.Key(a)
-		now := s.N.Now()
+		key, ok := s.N().Key(a)
+		now := s.N().Now()
 		if !ok || t < now-readWindowMs || t > now+readWindowMs ||
-			!ed25519.Verify(key[:], ReadRequest(s.N.G.Instance, a, t), sig[:]) {
+			!ed25519.Verify(key[:], ReadRequest(s.N().G.Instance, a, t), sig[:]) {
 			s.refuse(w, ID{}, node.ErrSignature)
 			return
 		}
@@ -324,7 +342,7 @@ func (s *Server) holder(next func(http.ResponseWriter, *http.Request, AccountNo)
 
 func (s *Server) balance(w http.ResponseWriter, _ *http.Request, no AccountNo) {
 	var a ledger.Account
-	if err := s.N.View(func(c *ledger.Core) { a, _ = c.Account(no) }); err != nil {
+	if err := s.N().View(func(c *ledger.Core) { a, _ = c.Account(no) }); err != nil {
 		s.refuse(w, ID{}, err)
 		return
 	}
@@ -333,7 +351,7 @@ func (s *Server) balance(w http.ResponseWriter, _ *http.Request, no AccountNo) {
 
 func (s *Server) entries(w http.ResponseWriter, r *http.Request, no AccountNo) {
 	from, _ := strconv.ParseInt(r.URL.Query().Get("from"), 10, 64)
-	st, next, err := s.N.Statement(no, from, 100)
+	st, next, err := s.N().Statement(no, from, 100)
 	if err != nil {
 		s.refuse(w, ID{}, err)
 		return
@@ -347,7 +365,7 @@ func (s *Server) entries(w http.ResponseWriter, r *http.Request, no AccountNo) {
 }
 
 func (s *Server) proof(w http.ResponseWriter, _ *http.Request, no AccountNo) {
-	c := s.N.Sealed()
+	c := s.N().Sealed()
 	if c == nil || c.Tree == nil {
 		send(w, http.StatusNotFound, Failure{"not_sealed", "no checkpoint yet; try again in a few seconds"})
 		return
@@ -368,11 +386,11 @@ func (s *Server) grant(w http.ResponseWriter, r *http.Request) {
 	if !s.body(w, r, 1<<10, &q) {
 		return
 	}
-	o := SignedOrder{Order: Order{Op: OpIssue, Role: RoleIssuers, Safety: Standard, Instance: s.N.G.Instance,
-		Txn: NewID(s.N.Now()), Payee: q.Account, Amount: 100 * Micros, Code: CodeIssue, ValidUntil: s.N.Now() + 60_000}}
+	o := SignedOrder{Order: Order{Op: OpIssue, Role: RoleIssuers, Safety: Standard, Instance: s.N().G.Instance,
+		Txn: NewID(s.N().Now()), Payee: q.Account, Amount: 100 * Micros, Code: CodeIssue, ValidUntil: s.N().Now() + 60_000}}
 	o.Sign(0, s.Issuers[0])
 	o.Sign(1, s.Issuers[1])
-	rc, err := s.N.Submit(r.Context(), &o)
+	rc, err := s.N().Submit(r.Context(), &o)
 	if err != nil {
 		s.refuse(w, o.Txn, err)
 		return
