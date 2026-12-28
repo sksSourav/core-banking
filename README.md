@@ -6,14 +6,15 @@ A small, working version of the ledger core and payment flow from the book. It i
 
 ## Try it in two minutes
 
-Pick the program for your computer from the `bin` folder: `corebank-windows.exe`, `corebank-mac-apple`, `corebank-mac-intel` or `corebank-linux`. The commands below call it `corebank`.
+You need [Go](https://go.dev/dl/) 1.27 or newer.
 
 ```
-corebank demo           a complete story with an audit, in the terminal
-corebank serve -demo    then open http://127.0.0.1:8080
+go build ./cmd/corebank
+./corebank demo           a complete story with an audit, in the terminal
+./corebank serve -demo    then open http://127.0.0.1:8080
 ```
 
-On the web page, open two accounts, give them test money, and pay from one to the other. The programs are not signed, so Windows or macOS may warn you. You can also build it yourself with Go 1.27: `go build ./cmd/corebank`.
+On the web page, open two accounts, give them test money, and pay from one to the other.
 
 ## What works in 0.1
 
@@ -124,3 +125,9 @@ corebank scan-logs -dir bank/logs
 | `internal/logs` | The four logs and the scanner |
 | `internal/api`, `internal/client`, `internal/auth` | Web interface, client, signatures |
 | `internal/e2e` | Tests of everything together |
+
+## Help and license
+
+Ideas, questions and code are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). Please report security problems as [SECURITY.md](SECURITY.md) says, not in public.
+
+The license is the GNU Affero General Public License, version 3 or later ([LICENSE](LICENSE)). You may use, change and share the software. If you change it and let other people use it over a network, you must offer them your changed code.
