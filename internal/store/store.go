@@ -728,7 +728,8 @@ func (l *Log) Cut(at Cursor) error {
 		if err != nil {
 			return err
 		}
-		if keep == 0 && i > 0 {
+		// A file that begins exactly here stays, empty: the one before it is sealed.
+		if s.start > at.Offset {
 			if err := os.Remove(s.path); err != nil {
 				return err
 			}
