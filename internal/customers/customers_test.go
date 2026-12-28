@@ -328,7 +328,9 @@ func TestBadConnection(t *testing.T) {
 // After forgetting, the name is in no file any more, and the ledgers still agree.
 func TestForget(t *testing.T) {
 	w := start(t)
-	anna, ravi := w.person("Anna-Kowalska"), w.person("Ravi")
+	_, k, _ := ed25519.GenerateKey(nil)
+	register := Request{No: NewID(w.clock.Load()), Action: "register", Profile: &Profile{Name: "Anna-Kowalska"}}
+	anna, ravi := who{k, w.must(k, register).Customer}, w.person("Ravi")
 	w.account(anna, anna.id)
 	couple := w.must(anna.key, Request{Action: "create", Kind: "group", Profile: &Profile{Name: "Couple"}}).Customer
 	w.refuse(ErrAccounts, anna.key, Request{Action: "forget"})
@@ -342,6 +344,10 @@ func TestForget(t *testing.T) {
 	r := Request{No: NewID(w.clock.Load()), Action: "forget"}
 	w.must(anna.key, r)
 	w.must(anna.key, r)
+	w.must(anna.key, register) // a late copy of the first request must not bring the name back
+	if p, err := w.s.profile(anna.id); err != nil || p.Name != "" {
+		t.Error("a late request brought the name back", p, err)
+	}
 	w.refuse(ErrPerson, anna.key, Request{Action: "show"})
 	pub := node.Public(anna.key)
 	files, _ := filepath.Glob(filepath.Join(w.dir, "*"))
